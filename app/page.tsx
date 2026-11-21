@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import Image from "next/image";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { HOSPITAL_UNITS, getUnitLoginEmail } from "@/lib/units";
@@ -10,6 +11,7 @@ type PageKey = "home" | "report" | "investigation" | "quality";
 type Grade = "BIRU" | "HIJAU" | "KUNING" | "MERAH";
 
 type Incident = {
+  databaseId: string;
   id: string;
   date: string;
   reportedAt: string;
@@ -18,9 +20,83 @@ type Incident = {
   incident: string;
   grade: Grade;
   status: string;
+  canEdit: boolean;
+  attachmentPath: string | null;
+  reporterSignaturePath: string | null;
+  receiverName: string | null;
+  receiverSignaturePath: string | null;
+  receivedAt: string | null;
+  report: EditableReport;
+};
+
+type PrintingIncident = {
+  incident: Incident;
+  attachmentImageUrl: string | null;
+  reporterSignatureUrl: string | null;
+  receiverSignatureUrl: string | null;
+};
+
+type EditableReport = {
+  reported_at: string;
+  patient_name: string;
+  medical_record_number: string;
+  patient_age: string;
+  age_group: string;
+  gender: string;
+  payer: string;
+  incident_date: string;
+  incident_time: string;
+  incident_summary: string;
+  chronology: string;
+  incident_type: string;
+  related_service: string;
+  impact: string;
+  probability: string;
+  first_reporter: string;
+  incident_concerns: string;
+  incident_location: string;
+  responsible_department: string;
+  immediate_action: string;
+  action_taken_by: string;
+  happened_before: boolean;
+  previous_prevention: string;
+  reporter_name: string;
+};
+
+type IncidentReportRecord = EditableReport & {
+  id: string;
+  report_code: string;
+  room: string;
+  initial_grade: Grade | null;
+  final_grade: Grade | null;
+  status: string;
+  attachment_path: string | null;
+  reporter_signature_path: string | null;
+  receiver_name: string | null;
+  receiver_signature_path: string | null;
+  received_at: string | null;
+  verified_by: string | null;
+  verified_at: string | null;
 };
 
 type UserProfile = { unit: string; role: "pelapor" | "karu" | "pmkp" };
+
+type HistoricalSummaryEntry = {
+  label: string;
+  count: number | null;
+  suppressed: boolean;
+};
+
+type HistoricalArchiveSummary = {
+  total: number;
+  mapped: number;
+  unassigned: number;
+  gradeDisagreements: number;
+  departmentCounts: HistoricalSummaryEntry[];
+  statusCounts: HistoricalSummaryEntry[];
+  systemGradeCounts: HistoricalSummaryEntry[];
+  sourceGradeCounts: HistoricalSummaryEntry[];
+};
 
 const pageTitles: Record<PageKey, string> = {
   home: "Beranda",
@@ -128,6 +204,225 @@ function AuthScreen({
   );
 }
 
+function SignaturePad({
+  name,
+  helperText,
+  existingSignatureUrl,
+}: {
+  name: string;
+  helperText: string;
+  existingSignatureUrl?: string | null;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const drawingRef = useRef(false);
+
+  function getPoint(event: React.PointerEvent<HTMLCanvasElement>) {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const bounds = canvas.getBoundingClientRect();
+    return {
+      x: ((event.clientX - bounds.left) / bounds.width) * canvas.width,
+      y: ((event.clientY - bounds.top) / bounds.height) * canvas.height,
+    };
+  }
+
+  function beginDrawing(event: React.PointerEvent<HTMLCanvasElement>) {
+    event.preventDefault();
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    if (!canvas || !context) return;
+    canvas.setPointerCapture(event.pointerId);
+    const point = getPoint(event);
+    context.beginPath();
+    context.moveTo(point.x, point.y);
+    context.strokeStyle = "#111";
+    context.lineWidth = 4;
+    context.lineCap = "round";
+    context.lineJoin = "round";
+    drawingRef.current = true;
+  }
+
+  function continueDrawing(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (!drawingRef.current) return;
+    const context = canvasRef.current?.getContext("2d");
+    if (!context) return;
+    const point = getPoint(event);
+    context.lineTo(point.x, point.y);
+    context.stroke();
+  }
+
+  function finishDrawing(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (!drawingRef.current) return;
+    const context = canvasRef.current?.getContext("2d");
+    if (context) {
+      const point = getPoint(event);
+      context.lineTo(point.x + 0.1, point.y + 0.1);
+      context.stroke();
+    }
+    drawingRef.current = false;
+    if (canvasRef.current && inputRef.current) {
+      inputRef.current.value = canvasRef.current.toDataURL("image/png");
+    }
+  }
+
+  function clearDrawing() {
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    if (canvas && context) context.clearRect(0, 0, canvas.width, canvas.height);
+    if (inputRef.current) inputRef.current.value = "";
+    drawingRef.current = false;
+  }
+
+  return (
+    <div className="signature-pad">
+      {existingSignatureUrl && (
+        <div className="signature-existing">
+          <span>Tanda tangan yang tersimpan</span>
+          <img src={existingSignatureUrl} alt="Tanda tangan penerima yang tersimpan" />
+        </div>
+      )}
+      <canvas
+        ref={canvasRef}
+        className="signature-canvas"
+        width={900}
+        height={180}
+        aria-label="Area untuk menggambar tanda tangan"
+        onPointerDown={beginDrawing}
+        onPointerMove={continueDrawing}
+        onPointerUp={finishDrawing}
+        onPointerCancel={finishDrawing}
+      />
+      <input ref={inputRef} type="hidden" name={name} />
+      <div className="signature-pad-footer">
+        <span>{helperText}</span>
+        <button className="button button-secondary" type="button" onClick={clearDrawing}>Hapus coretan baru</button>
+      </div>
+    </div>
+  );
+}
+
+function PrintLetterhead({ title, subtitle }: { title: string; subtitle: string }) {
+  return (
+    <header className="print-heading">
+      <div className="print-letterhead">
+        <Image
+          className="print-letterhead-logo"
+          src="/logo-kabupaten-magelang.png"
+          alt="Lambang Kabupaten Magelang"
+          width={2322}
+          height={3078}
+          loading="eager"
+          unoptimized
+        />
+        <div className="print-letterhead-copy">
+          <p className="print-government-name">PEMERINTAH KABUPATEN MAGELANG</p>
+          <p className="print-hospital-name">RUMAH SAKIT UMUM DAERAH MERAH PUTIH</p>
+          <p>Jl. Raya Magelang-Yogyakarta KM 5 Mungkidan, Danurejo, Mertoyudan</p>
+          <p>Telp. (0293) 3202654, 3202284, IGD: 3276000 KP. 56172</p>
+          <p>e-mail: rsdmerahputihkabmgl@gmail.com</p>
+        </div>
+        <Image
+          className="print-letterhead-hospital-logo"
+          src="/logo-rs-merah-putih.png"
+          alt="Logo RSUD Merah Putih"
+          width={1280}
+          height={1280}
+          loading="eager"
+          unoptimized
+        />
+      </div>
+      <h1>{title}</h1>
+      <p>{subtitle}</p>
+    </header>
+  );
+}
+
+function parseHistoricalSummary(value: unknown): HistoricalArchiveSummary | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const response = value as Record<string, unknown>;
+  const rawSummary = response.summary;
+  if (typeof rawSummary !== "object" || rawSummary === null || Array.isArray(rawSummary)) return null;
+  const summary = rawSummary as Record<string, unknown>;
+
+  const parseEntries = (value: unknown): HistoricalSummaryEntry[] | null => {
+    if (!Array.isArray(value)) return null;
+    const entries: HistoricalSummaryEntry[] = [];
+    for (const rawEntry of value) {
+      if (typeof rawEntry !== "object" || rawEntry === null || Array.isArray(rawEntry)) return null;
+      const entry = rawEntry as Record<string, unknown>;
+      if (
+        typeof entry.label !== "string" ||
+        (entry.count !== null && (typeof entry.count !== "number" || !Number.isInteger(entry.count))) ||
+        typeof entry.suppressed !== "boolean"
+      ) return null;
+      entries.push({
+        label: entry.label,
+        count: entry.count,
+        suppressed: entry.suppressed,
+      });
+    }
+    return entries;
+  };
+
+  const departmentCounts = parseEntries(summary.departmentCounts);
+  const statusCounts = parseEntries(summary.statusCounts);
+  const systemGradeCounts = parseEntries(summary.systemGradeCounts);
+  const sourceGradeCounts = parseEntries(summary.sourceGradeCounts);
+  const { total, mapped, unassigned, gradeDisagreements } = summary;
+  if (
+    !departmentCounts ||
+    !statusCounts ||
+    !systemGradeCounts ||
+    !sourceGradeCounts ||
+    typeof total !== "number" ||
+    !Number.isInteger(total) ||
+    typeof mapped !== "number" ||
+    !Number.isInteger(mapped) ||
+    typeof unassigned !== "number" ||
+    !Number.isInteger(unassigned) ||
+    typeof gradeDisagreements !== "number" ||
+    !Number.isInteger(gradeDisagreements)
+  ) return null;
+
+  return {
+    total,
+    mapped,
+    unassigned,
+    gradeDisagreements,
+    departmentCounts,
+    statusCounts,
+    systemGradeCounts,
+    sourceGradeCounts,
+  };
+}
+
+function HistoricalSummaryBreakdown({
+  title,
+  entries,
+}: {
+  title: string;
+  entries: HistoricalSummaryEntry[];
+}) {
+  return (
+    <div className="historical-breakdown">
+      <h4>{title}</h4>
+      {entries.length === 0 ? (
+        <span className="history-empty">Belum ada data</span>
+      ) : (
+        <ul>
+          {entries.map((entry) => (
+            <li key={entry.label}>
+              <span>{entry.label}</span>
+              <strong>{entry.suppressed ? "Disamarkan" : entry.count}</strong>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function Portal() {
   const [page, setPage] = useState<PageKey>("home");
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -139,6 +434,7 @@ export default function Portal() {
   const [reportImpact, setReportImpact] = useState("");
   const [reportProbability, setReportProbability] = useState("");
   const [fileName, setFileName] = useState("");
+  const [printingIncident, setPrintingIncident] = useState<PrintingIncident | null>(null);
   const [supabase, setSupabase] = useState<ReturnType<typeof createSupabaseBrowserClient> | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -148,7 +444,14 @@ export default function Portal() {
   const [authError, setAuthError] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [reportsLoading, setReportsLoading] = useState(false);
+  const [historicalSummary, setHistoricalSummary] = useState<HistoricalArchiveSummary | null>(null);
+  const [historicalSummaryLoading, setHistoricalSummaryLoading] = useState(false);
+  const [historicalSummaryError, setHistoricalSummaryError] = useState("");
   const [reportSubmitting, setReportSubmitting] = useState(false);
+  const [editingIncident, setEditingIncident] = useState<Incident | null>(null);
+  const [editSubmitting, setEditSubmitting] = useState(false);
+  const [reportActionId, setReportActionId] = useState<string | null>(null);
+  const [reportActionError, setReportActionError] = useState("");
   const [configurationError, setConfigurationError] = useState("");
 
   useEffect(() => {
@@ -208,7 +511,7 @@ export default function Portal() {
           return;
         }
         if (userProfile.role !== "pelapor" || !HOSPITAL_UNITS.includes(userProfile.unit)) {
-          setAuthError("Akun ini bukan akun Pelapor yang terdaftar.");
+          setAuthError("Akun Pelapor untuk unit ini tidak terdaftar.");
           setReportsLoading(false);
           await supabase.auth.signOut();
           return;
@@ -217,7 +520,8 @@ export default function Portal() {
         setProfile(userProfile as UserProfile);
         const { data: rows, error: reportsError } = await supabase
           .from("incident_reports")
-          .select("id, report_code, reported_at, patient_name, room, incident_summary, initial_grade, final_grade, status")
+          .select("*")
+          .eq("created_by", session.user.id)
           .order("reported_at", { ascending: false });
 
         if (!active) return;
@@ -227,22 +531,7 @@ export default function Portal() {
           return;
         }
 
-        setIncidents(
-          (rows ?? []).map((row) => ({
-            id: row.report_code,
-            date: new Date(row.reported_at).toLocaleDateString("id-ID", {
-              day: "2-digit",
-              month: "short",
-              year: "numeric",
-            }),
-            reportedAt: row.reported_at,
-            patient: row.patient_name,
-            room: row.room,
-            incident: row.incident_summary,
-            grade: (row.final_grade ?? row.initial_grade ?? "BIRU") as Grade,
-            status: reportStatusLabel(row.status),
-          })),
-        );
+        setIncidents((rows ?? []).map((row) => mapIncidentRecord(row as IncidentReportRecord)));
         setReportsLoading(false);
       });
 
@@ -250,6 +539,97 @@ export default function Portal() {
       active = false;
     };
   }, [session?.user.id, supabase]);
+
+  useEffect(() => {
+    if (!session?.access_token || !profile) {
+      setHistoricalSummary(null);
+      setHistoricalSummaryError("");
+      setHistoricalSummaryLoading(false);
+      return;
+    }
+
+    let active = true;
+    setHistoricalSummary(null);
+    setHistoricalSummaryError("");
+    setHistoricalSummaryLoading(true);
+
+    void fetch("/api/historical/summary", {
+      headers: { Authorization: `Bearer ${session.access_token}` },
+      cache: "no-store",
+    })
+      .then(async (response) => {
+        let body: unknown;
+        try {
+          body = await response.json();
+        } catch {
+          throw new Error("Respons ringkasan historis tidak dapat dibaca.");
+        }
+
+        if (!response.ok) {
+          const errorMessage =
+            typeof body === "object" &&
+            body !== null &&
+            "error" in body &&
+            typeof body.error === "string"
+              ? body.error
+              : "Ringkasan arsip historis gagal dimuat.";
+          throw new Error(errorMessage);
+        }
+
+        const summary = parseHistoricalSummary(body);
+        if (!summary) throw new Error("Format ringkasan historis tidak valid.");
+        return summary;
+      })
+      .then((summary) => {
+        if (active) setHistoricalSummary(summary);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setHistoricalSummaryError(
+            error instanceof Error ? error.message : "Ringkasan arsip historis gagal dimuat.",
+          );
+        }
+      })
+      .finally(() => {
+        if (active) setHistoricalSummaryLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [profile?.role, profile?.unit, session?.access_token]);
+
+  useEffect(() => {
+    const clearPrintedReport = () => setPrintingIncident(null);
+    window.addEventListener("afterprint", clearPrintedReport);
+    return () => window.removeEventListener("afterprint", clearPrintedReport);
+  }, []);
+
+  useEffect(() => {
+    if (!printingIncident) return;
+    let active = true;
+
+    async function printWhenImagesReady() {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      const sheet = document.getElementById("report-print-sheet");
+      if (!sheet) throw new Error("Lembar cetak laporan tidak ditemukan.");
+      await Promise.all(Array.from(sheet.querySelectorAll("img")).map((image) => image.decode()));
+      if (active) window.print();
+    }
+
+    void printWhenImagesReady().catch((error: unknown) => {
+      if (!active) return;
+      setPrintingIncident(null);
+      setReportActionError(
+        `Gagal menyiapkan logo atau gambar lampiran untuk dicetak: ${error instanceof Error ? error.message : "gambar tidak dapat dimuat."}`,
+      );
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [printingIncident]);
 
   const filteredIncidents = incidents.filter((incident) => {
     const matchesText = `${incident.id} ${incident.patient} ${incident.room} ${incident.incident}`
@@ -262,6 +642,47 @@ export default function Portal() {
   function showNotice(message: string) {
     setNotification(message);
     window.setTimeout(() => setNotification(""), 5000);
+  }
+
+  async function handleReportPrint(incident: Incident) {
+    setReportActionError("");
+    let attachmentImageUrl: string | null = null;
+    let reporterSignatureUrl: string | null = null;
+    let receiverSignatureUrl: string | null = null;
+    const attachmentPath = incident.attachmentPath;
+
+    if (attachmentPath || incident.reporterSignaturePath || incident.receiverSignaturePath) {
+      if (!supabase) {
+        setReportActionError("Sesi Supabase tidak tersedia untuk memuat lampiran dan tanda tangan.");
+        return;
+      }
+
+      try {
+        const signedUrl = async (path: string, label: string) => {
+          const { data, error } = await supabase.storage
+            .from("ikp-attachments")
+            .createSignedUrl(path, 600);
+          if (error) throw new Error(`${label}: ${error.message}`);
+          return data.signedUrl;
+        };
+        if (attachmentPath && /\.(?:jpe?g|png)$/i.test(attachmentPath)) {
+          attachmentImageUrl = await signedUrl(attachmentPath, "Gambar lampiran gagal disiapkan");
+        }
+        if (incident.reporterSignaturePath) {
+          reporterSignatureUrl = await signedUrl(incident.reporterSignaturePath, "Tanda tangan pelapor gagal disiapkan");
+        }
+        if (incident.receiverSignaturePath) {
+          receiverSignatureUrl = await signedUrl(incident.receiverSignaturePath, "Tanda tangan penerima gagal disiapkan");
+        }
+      } catch (error) {
+        setReportActionError(
+          `Gagal menyiapkan gambar untuk dicetak: ${error instanceof Error ? error.message : "kesalahan jaringan."}`,
+        );
+        return;
+      }
+    }
+
+    setPrintingIncident({ incident, attachmentImageUrl, reporterSignatureUrl, receiverSignatureUrl });
   }
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
@@ -289,11 +710,12 @@ export default function Portal() {
   }
 
   async function refreshReports() {
-    if (!supabase) return;
+    if (!supabase || !session?.user.id) return;
     setReportsLoading(true);
     const { data: rows, error } = await supabase
       .from("incident_reports")
-      .select("id, report_code, reported_at, patient_name, room, incident_summary, initial_grade, final_grade, status")
+      .select("*")
+      .eq("created_by", session.user.id)
       .order("reported_at", { ascending: false });
 
     if (error) {
@@ -302,22 +724,7 @@ export default function Portal() {
       return;
     }
 
-    setIncidents(
-      (rows ?? []).map((row) => ({
-        id: row.report_code,
-        date: new Date(row.reported_at).toLocaleDateString("id-ID", {
-          day: "2-digit",
-          month: "short",
-          year: "numeric",
-        }),
-        reportedAt: row.reported_at,
-        patient: row.patient_name,
-        room: row.room,
-        incident: row.incident_summary,
-        grade: (row.final_grade ?? row.initial_grade ?? "BIRU") as Grade,
-        status: reportStatusLabel(row.status),
-      })),
-    );
+    setIncidents((rows ?? []).map((row) => mapIncidentRecord(row as IncidentReportRecord)));
     setReportsLoading(false);
   }
 
@@ -334,6 +741,19 @@ export default function Portal() {
     const probability = String(formData.get("probability") ?? "");
     const grade = calculateGrade(impact, probability);
     const file = formData.get("attachment");
+    const reporterSignatureData = String(formData.get("reporter_signature_data") ?? "");
+    if (!reporterSignatureData) {
+      showNotice("Tanda tangan pelapor wajib diisi.");
+      return;
+    }
+
+    let reporterSignatureBlob: Blob;
+    try {
+      reporterSignatureBlob = signatureDataUrlToBlob(reporterSignatureData);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Tanda tangan pelapor tidak valid.");
+      return;
+    }
 
     if (file instanceof File && file.size > 10 * 1024 * 1024) {
       showNotice("Ukuran lampiran melebihi batas 10 MB.");
@@ -348,6 +768,16 @@ export default function Portal() {
     setAuthError("");
     const reportId = crypto.randomUUID();
     let attachmentPath: string | null = null;
+    const reporterSignaturePath = `${session.user.id}/${reportId}/reporter-signature.png`;
+    const { error: signatureUploadError } = await supabase.storage
+      .from("ikp-attachments")
+      .upload(reporterSignaturePath, reporterSignatureBlob, { contentType: "image/png", upsert: false });
+
+    if (signatureUploadError) {
+      setReportSubmitting(false);
+      setAuthError(`Tanda tangan pelapor gagal disimpan: ${signatureUploadError.message}`);
+      return;
+    }
 
     if (file instanceof File && file.size > 0) {
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -357,8 +787,15 @@ export default function Portal() {
         .upload(attachmentPath, file, { contentType: file.type, upsert: false });
 
       if (uploadError) {
+        const { error: cleanupError } = await supabase.storage
+          .from("ikp-attachments")
+          .remove([reporterSignaturePath]);
         setReportSubmitting(false);
-        showNotice(`Lampiran gagal diunggah: ${uploadError.message}`);
+        setAuthError(
+          cleanupError
+            ? `Lampiran gagal diunggah (${uploadError.message}); tanda tangan juga gagal dibersihkan (${cleanupError.message}).`
+            : `Lampiran gagal diunggah: ${uploadError.message}`,
+        );
         return;
       }
     }
@@ -391,6 +828,7 @@ export default function Portal() {
       happened_before: formData.get("happened_before") === "Ya",
       previous_prevention: String(formData.get("previous_prevention") ?? "").trim() || null,
       reporter_name: String(formData.get("reporter_name") ?? "").trim(),
+      reporter_signature_path: reporterSignaturePath,
       initial_grade: grade,
       status: "submitted",
       attachment_path: attachmentPath,
@@ -398,18 +836,13 @@ export default function Portal() {
 
     const { error } = await supabase.from("incident_reports").insert(payload);
     if (error) {
-      if (attachmentPath) {
-        const { error: cleanupError } = await supabase.storage
-          .from("ikp-attachments")
-          .remove([attachmentPath]);
-        if (cleanupError) {
-          setAuthError(`Laporan gagal disimpan (${error.message}); pembersihan lampiran juga gagal (${cleanupError.message}).`);
-        } else {
-          setAuthError(`Laporan gagal disimpan: ${error.message}`);
-        }
-      } else {
-        setAuthError(`Laporan gagal disimpan: ${error.message}`);
-      }
+      const uploadedPaths = [reporterSignaturePath, attachmentPath].filter((path): path is string => Boolean(path));
+      const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove(uploadedPaths);
+      setAuthError(
+        cleanupError
+          ? `Laporan gagal disimpan (${error.message}); lampiran/tanda tangan juga gagal dibersihkan (${cleanupError.message}).`
+          : `Laporan gagal disimpan: ${error.message}`,
+      );
       setReportSubmitting(false);
       return;
     }
@@ -425,10 +858,215 @@ export default function Portal() {
     showNotice("Laporan berhasil disimpan ke Supabase.");
   }
 
+  async function handleEditSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !session?.user.id || !profile || !editingIncident) return;
+
+    const formData = new FormData(event.currentTarget);
+    const file = formData.get("attachment");
+    if (file instanceof File && file.size > 10 * 1024 * 1024) {
+      setReportActionError("Ukuran lampiran melebihi batas 10 MB.");
+      return;
+    }
+    if (file instanceof File && file.size > 0 && !["image/jpeg", "image/png", "application/pdf"].includes(file.type)) {
+      setReportActionError("Lampiran harus berupa JPG, PNG, atau PDF.");
+      return;
+    }
+
+    const receiverSignatureData = String(formData.get("receiver_signature_data") ?? "");
+    const enteredReceiverName = String(formData.get("receiver_name") ?? "").trim();
+    const receiverName = enteredReceiverName || editingIncident.receiverName || "";
+    let receiverSignatureBlob: Blob | null = null;
+    if (receiverSignatureData) {
+      try {
+        receiverSignatureBlob = signatureDataUrlToBlob(receiverSignatureData);
+      } catch (error) {
+        setReportActionError(error instanceof Error ? error.message : "Tanda tangan penerima tidak valid.");
+        return;
+      }
+    }
+
+    if (receiverName && !receiverSignatureBlob && !editingIncident.receiverSignaturePath) {
+      setReportActionError("Gambarkan tanda tangan penerima untuk menyimpan nama penerima.");
+      return;
+    }
+    if (receiverName && receiverName !== (editingIncident.receiverName ?? "") && editingIncident.receiverSignaturePath && !receiverSignatureBlob) {
+      setReportActionError("Gambarkan ulang tanda tangan penerima setelah mengubah namanya.");
+      return;
+    }
+    if (receiverSignatureBlob && !receiverName) {
+      setReportActionError("Isi nama penerima sebelum menambahkan tanda tangan.");
+      return;
+    }
+
+    setEditSubmitting(true);
+    setReportActionError("");
+    const previousAttachmentPath = editingIncident.attachmentPath;
+    let attachmentPath = previousAttachmentPath;
+    let uploadedAttachmentPath: string | null = null;
+    const previousReceiverSignaturePath = editingIncident.receiverSignaturePath;
+    let receiverSignaturePath = previousReceiverSignaturePath;
+    let uploadedReceiverSignaturePath: string | null = null;
+
+    if (receiverSignatureBlob) {
+      uploadedReceiverSignaturePath = `${session.user.id}/${editingIncident.databaseId}/receiver-signature-${crypto.randomUUID()}.png`;
+      const { error: signatureUploadError } = await supabase.storage
+        .from("ikp-attachments")
+        .upload(uploadedReceiverSignaturePath, receiverSignatureBlob, { contentType: "image/png", upsert: false });
+      if (signatureUploadError) {
+        setReportActionError(`Tanda tangan penerima gagal diunggah: ${signatureUploadError.message}`);
+        setEditSubmitting(false);
+        return;
+      }
+      receiverSignaturePath = uploadedReceiverSignaturePath;
+    }
+
+    if (file instanceof File && file.size > 0) {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+      uploadedAttachmentPath = `${session.user.id}/${editingIncident.databaseId}/${crypto.randomUUID()}-${safeName}`;
+      const { error: uploadError } = await supabase.storage
+        .from("ikp-attachments")
+        .upload(uploadedAttachmentPath, file, { contentType: file.type, upsert: false });
+
+      if (uploadError) {
+        let message = `Lampiran gagal diunggah: ${uploadError.message}`;
+        if (uploadedReceiverSignaturePath) {
+          const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove([uploadedReceiverSignaturePath]);
+          if (cleanupError) message += ` Tanda tangan baru juga gagal dibersihkan: ${cleanupError.message}`;
+        }
+        setReportActionError(message);
+        setEditSubmitting(false);
+        return;
+      }
+      attachmentPath = uploadedAttachmentPath;
+    }
+
+    const impact = String(formData.get("impact") ?? "");
+    const probability = String(formData.get("probability") ?? "");
+    const payload = {
+      reported_at: new Date(`${String(formData.get("reported_at"))}T12:00:00+07:00`).toISOString(),
+      patient_name: String(formData.get("patient_name") ?? "").trim(),
+      medical_record_number: String(formData.get("medical_record_number") ?? "").trim(),
+      patient_age: String(formData.get("patient_age") ?? "").trim(),
+      age_group: String(formData.get("age_group") ?? ""),
+      gender: String(formData.get("gender") ?? ""),
+      payer: String(formData.get("payer") ?? ""),
+      incident_date: String(formData.get("incident_date") ?? ""),
+      incident_time: String(formData.get("incident_time") ?? ""),
+      incident_summary: String(formData.get("incident_summary") ?? "").trim(),
+      chronology: String(formData.get("chronology") ?? "").trim(),
+      incident_type: String(formData.get("incident_type") ?? ""),
+      related_service: String(formData.get("related_service") ?? ""),
+      impact,
+      probability,
+      first_reporter: String(formData.get("first_reporter") ?? ""),
+      incident_concerns: String(formData.get("incident_concerns") ?? ""),
+      incident_location: String(formData.get("incident_location") ?? "").trim(),
+      responsible_department: String(formData.get("responsible_department") ?? ""),
+      immediate_action: String(formData.get("immediate_action") ?? "").trim(),
+      action_taken_by: String(formData.get("action_taken_by") ?? ""),
+      happened_before: formData.get("happened_before") === "Ya",
+      previous_prevention: String(formData.get("previous_prevention") ?? "").trim() || null,
+      reporter_name: String(formData.get("reporter_name") ?? "").trim(),
+      attachment_path: attachmentPath,
+      receiver_name: receiverName || null,
+      receiver_signature_path: receiverSignaturePath,
+      received_at: receiverName
+        ? String(formData.get("received_at") ?? "").trim() || editingIncident.receivedAt || getJakartaDate()
+        : null,
+    };
+
+    const { data: updatedReport, error } = await supabase
+      .from("incident_reports")
+      .update(payload)
+      .eq("id", editingIncident.databaseId)
+      .select("id")
+      .maybeSingle();
+
+    if (error || !updatedReport) {
+      let message = error?.message ?? "Laporan tidak dapat diubah; mungkin sudah diterima atau diverifikasi.";
+      const newUploadPaths = [uploadedAttachmentPath, uploadedReceiverSignaturePath]
+        .filter((path): path is string => Boolean(path));
+      if (newUploadPaths.length) {
+        const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove(newUploadPaths);
+        if (cleanupError) message += ` Pembersihan berkas baru juga gagal: ${cleanupError.message}`;
+      }
+      setReportActionError(`Perubahan gagal disimpan: ${message}`);
+      setEditSubmitting(false);
+      return;
+    }
+
+    setEditingIncident(null);
+    setEditSubmitting(false);
+    await refreshReports();
+
+    const obsoleteFilePaths = [
+      uploadedAttachmentPath && previousAttachmentPath ? previousAttachmentPath : null,
+      uploadedReceiverSignaturePath && previousReceiverSignaturePath ? previousReceiverSignaturePath : null,
+    ].filter((path): path is string => Boolean(path));
+    if (obsoleteFilePaths.length) {
+      const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove(obsoleteFilePaths);
+      if (cleanupError) {
+        setReportActionError(`Laporan berhasil diperbarui, tetapi berkas lama gagal dibersihkan: ${cleanupError.message}`);
+        return;
+      }
+    }
+
+    showNotice("Laporan berhasil diperbarui.");
+  }
+
+  async function handleDeleteIncident(incident: Incident) {
+    if (!supabase || !incident.canEdit || reportActionId) return;
+    const confirmed = window.confirm(
+      `Hapus laporan ${incident.id}? Penghapusan permanen dan tidak dapat dibatalkan.`,
+    );
+    if (!confirmed) return;
+
+    setReportActionId(incident.databaseId);
+    setReportActionError("");
+    const { data: deletedReport, error } = await supabase
+      .from("incident_reports")
+      .delete()
+      .eq("id", incident.databaseId)
+      .select("id")
+      .maybeSingle();
+
+    if (error || !deletedReport) {
+      setReportActionError(
+        `Laporan gagal dihapus: ${error?.message ?? "Laporan mungkin sudah diterima atau diverifikasi."}`,
+      );
+      setReportActionId(null);
+      return;
+    }
+
+    const reportFilePaths = [
+      incident.attachmentPath,
+      incident.reporterSignaturePath,
+      incident.receiverSignaturePath,
+    ].filter((path): path is string => Boolean(path));
+    let fileCleanupFailed = false;
+    if (reportFilePaths.length) {
+      const { error: cleanupError } = await supabase.storage
+        .from("ikp-attachments")
+        .remove(reportFilePaths);
+      if (cleanupError) {
+        fileCleanupFailed = true;
+        setReportActionError(`Laporan sudah dihapus, tetapi lampiran/tanda tangannya gagal dihapus: ${cleanupError.message}`);
+      }
+    }
+
+    await refreshReports();
+    setReportActionId(null);
+    if (!fileCleanupFailed) {
+      showNotice("Laporan berhasil dihapus.");
+    }
+  }
+
   const navItems: { key: PageKey; label: string; icon: string }[] = [
     { key: "home", label: "Beranda", icon: "home" },
     { key: "report", label: "Buat Laporan", icon: "report" },
     { key: "quality", label: "Laporan Saya", icon: "chart" },
+    { key: "investigation", label: "Investigasi sederhana", icon: "investigation" },
   ];
   const gradeCounts: Record<Grade, number> = {
     BIRU: incidents.filter((incident) => incident.grade === "BIRU").length,
@@ -440,7 +1078,6 @@ export default function Portal() {
   const monthlySummary = getMonthlyReportCounts(incidents);
   const maxMonthlyReports = Math.max(1, ...monthlySummary.map((item) => item.count));
   const gradeRing = getGradeRing(gradeCounts, totalReports);
-
   if (!authReady) {
     return <AuthScreen title="Memeriksa sesi" message="Menghubungkan ke Supabase..." />;
   }
@@ -451,7 +1088,7 @@ export default function Portal() {
 
   if (!session) {
     return (
-      <AuthScreen title="Masuk ke E-IKP" message="Pilih unit kerja sebagai username. Akun uji coba harus dibuat di Supabase Auth terlebih dahulu.">
+      <AuthScreen title="Masuk ke E-IKP" message="Pilih unit kerja. Akun unit digunakan bersama oleh petugas yang berwenang.">
         <form className="login-form" onSubmit={handleLogin}>
           <label className="field">
             <span className="field-label">Username / unit</span>
@@ -468,7 +1105,7 @@ export default function Portal() {
           <button className="button button-primary login-submit" disabled={authBusy || !selectedUnit}>
             {authBusy ? "Memeriksa akun..." : "Masuk"}
           </button>
-          <p className="login-safety">Akun yang tersedia saat ini adalah akun Pelapor untuk uji coba. Jangan gunakan data pasien nyata dengan password bersama.</p>
+          <p className="login-safety">Pengguna akun unit dapat mengisi investigasi Biru/Hijau. Nama Kepala Ruang/Instalasi dicatat pada formulir; akun bersama tidak membedakan pengguna secara otomatis.</p>
         </form>
       </AuthScreen>
     );
@@ -539,7 +1176,7 @@ export default function Portal() {
             </button>
             <div className="user-profile">
               <div className="avatar">{profile.unit.slice(0, 2)}</div>
-              <div className="user-copy"><strong>{profile.unit}</strong><span>Pelapor</span></div>
+              <div className="user-copy"><strong>{profile.unit}</strong><span>Akun unit</span></div>
               <button className="button button-secondary logout-button" onClick={() => void handleLogout()}>Keluar</button>
             </div>
           </div>
@@ -582,6 +1219,38 @@ export default function Portal() {
                 <MetricCard title="Dalam investigasi" value={String(incidents.filter((item) => item.status === "Dalam investigasi").length)} note="Status tindak lanjut" icon="chart" tone="blue" />
               </section>
 
+              <section className="panel historical-summary-panel" aria-label="Ringkasan arsip historis semua unit">
+                <div className="panel-heading">
+                  <div>
+                    <h3>Arsip historis lintas unit</h3>
+                    <p>Ringkasan agregat; identitas pasien dan kronologi tidak ditampilkan.</p>
+                  </div>
+                  <span className="history-scope-label">Semua unit</span>
+                </div>
+                {historicalSummaryLoading ? (
+                  <p className="history-message">Memuat ringkasan arsip historis...</p>
+                ) : historicalSummaryError ? (
+                  <p className="history-message history-error" role="status">{historicalSummaryError}</p>
+                ) : historicalSummary && historicalSummary.total === 0 ? (
+                  <p className="history-message">Belum ada data arsip historis yang diimpor.</p>
+                ) : historicalSummary ? (
+                  <>
+                    <div className="historical-summary-metrics">
+                      <div><span>Total arsip</span><strong>{historicalSummary.total}</strong></div>
+                      <div><span>Sudah cocok ke unit</span><strong>{historicalSummary.mapped}</strong></div>
+                      <div><span>Belum terpetakan</span><strong>{historicalSummary.unassigned}</strong></div>
+                      <div><span>Perbedaan grading</span><strong>{historicalSummary.gradeDisagreements}</strong></div>
+                    </div>
+                    <div className="historical-summary-breakdowns">
+                      <HistoricalSummaryBreakdown title="Departemen dari workbook" entries={historicalSummary.departmentCounts} />
+                      <HistoricalSummaryBreakdown title="Status historis" entries={historicalSummary.statusCounts} />
+                      <HistoricalSummaryBreakdown title="Grading sumber Excel" entries={historicalSummary.sourceGradeCounts} />
+                      <HistoricalSummaryBreakdown title="Grading hitungan sistem" entries={historicalSummary.systemGradeCounts} />
+                    </div>
+                  </>
+                ) : null}
+              </section>
+
               <section className="home-panels">
                 <div className="panel trend-panel">
                   <div className="panel-heading">
@@ -599,7 +1268,7 @@ export default function Portal() {
                   </div>
                 </div>
                 <div className="panel grade-panel">
-                  <div className="panel-heading"><div><h3>Grading risiko</h3><p>Distribusi laporan akun ini</p></div><button className="more-button" aria-label="Menu lainnya">•••</button></div>
+                  <div className="panel-heading"><div><h3>Grading risiko</h3><p>Distribusi laporan akun unit ini</p></div><button className="more-button" aria-label="Menu lainnya">•••</button></div>
                   <div className="grade-ring-wrap">
                     <div className="grade-ring" style={{ background: gradeRing }}><div><strong>{totalReports}</strong><span>laporan</span></div></div>
                     <div className="grade-legend">
@@ -615,10 +1284,10 @@ export default function Portal() {
 
               <section className="panel recent-panel">
                 <div className="panel-heading">
-                  <div><h3>Laporan terbaru</h3><p>Ringkasan laporan dari unit {profile.unit}</p></div>
-                  <button className="text-link" onClick={() => setPage("quality")}>Lihat semua <Icon name="arrow" size={15} /></button>
+                <div><h3>Laporan terbaru</h3><p>Ringkasan laporan dari unit {profile.unit}</p></div>
+                <button className="text-link" onClick={() => setPage("quality")}>Lihat semua <Icon name="arrow" size={15} /></button>
                 </div>
-                {reportsLoading ? <div className="empty-state">Memuat laporan...</div> : incidents.length === 0 ? <div className="empty-state">Belum ada laporan dari unit ini.</div> : <IncidentTable incidents={incidents.slice(0, 3)} onGrade={() => {}} compact />}
+                {reportsLoading ? <div className="empty-state">Memuat laporan...</div> : incidents.length === 0 ? <div className="empty-state">Belum ada laporan dari unit ini.</div> : <IncidentTable incidents={incidents.slice(0, 3)} compact />}
               </section>
 
               <div className="privacy-note"><Icon name="shield" size={16} /><span><strong>Budaya adil dan belajar.</strong> Informasi laporan digunakan untuk peningkatan mutu dan keselamatan pasien.</span></div>
@@ -683,24 +1352,30 @@ export default function Portal() {
                   {reportGrade && <div className="grading-preview"><div><strong>Grading risiko otomatis</strong><span>Estimasi awal berdasarkan dampak × probabilitas. Verifikasi tetap dilakukan atasan.</span></div><GradeBadge grade={reportGrade} /></div>}
                 </FormSection>
 
-                <FormSection number="03" title="Identitas pelapor" description="Informasi pelapor dan penerima laporan.">
+                <FormSection number="03" title="Identitas pelapor" description="Informasi pelapor dan paraf pembuat laporan.">
                   <div className="form-grid">
                     <Field label="Nama pelapor"><input required name="reporter_name" type="text" placeholder="Nama lengkap pelapor" /></Field>
                     <Field label="Tanggal melapor"><input required name="reported_at" type="date" defaultValue={new Date().toISOString().slice(0, 10)} /></Field>
                     <Field label="Orang pertama yang melapor"><select required name="first_reporter" defaultValue=""><option value="" disabled>Pilih pelapor pertama</option><option>Karyawan (dokter / perawat / lainnya)</option><option>Pasien</option><option>Keluarga / pendamping</option><option>Pengunjung</option><option>Lainnya</option></select></Field>
+                    <Field label="Tanda tangan / paraf pelapor" className="field-full">
+                      <SignaturePad name="reporter_signature_data" helperText="Tanda tangan wajib diisi; gunakan mouse atau layar sentuh." />
+                    </Field>
                   </div>
                 </FormSection>
-                <div className="form-footer"><span><Icon name="shield" size={16} /> Laporan disimpan untuk unit {profile.unit}.</span><button className="button button-primary" type="submit" disabled={reportSubmitting}>{reportSubmitting ? "Menyimpan..." : "Simpan laporan"} <Icon name="arrow" size={16} /></button></div>
+                <div className="form-footer">
+                  <span><Icon name="shield" size={16} /> Laporan disimpan untuk unit {profile.unit}.</span>
+                  <button className="button button-primary" type="submit" disabled={reportSubmitting}>{reportSubmitting ? "Menyimpan..." : "Simpan laporan"} <Icon name="arrow" size={16} /></button>
+                </div>
               </form>
             </div>
           )}
 
-          {page === "investigation" && (
-            <section className="panel role-placeholder">
-              <div className="modal-icon"><Icon name="shield" size={22} /></div>
-              <h2>Fitur investigasi belum tersedia untuk akun Pelapor</h2>
-              <p>Investigasi akan diaktifkan setelah akun Kepala Ruangan/PMKP dan policy aksesnya disiapkan.</p>
-            </section>
+          {page === "investigation" && profile.role === "pelapor" && supabase && session && (
+            <SimpleInvestigationPage
+              supabase={supabase}
+              session={session}
+              unit={profile.unit}
+            />
           )}
 
           {page === "quality" && (
@@ -723,15 +1398,1055 @@ export default function Portal() {
               {authError && <p className="auth-error form-error" role="alert">{authError}</p>}
               <section className="panel data-panel">
                 <div className="panel-heading"><div><h3>Daftar laporan insiden</h3><p>Data aktual dari Supabase, dibatasi oleh Row Level Security</p></div><span className="data-count">{filteredIncidents.length} laporan</span></div>
-                {reportsLoading ? <div className="empty-state">Memuat laporan dari Supabase...</div> : filteredIncidents.length === 0 ? <div className="empty-state">Belum ada laporan yang cocok.</div> : <IncidentTable incidents={filteredIncidents} onGrade={() => {}} compact />}
+                {reportActionError && !editingIncident && <p className="auth-error form-error" role="alert">{reportActionError}</p>}
+                {reportsLoading ? <div className="empty-state">Memuat laporan dari Supabase...</div> : filteredIncidents.length === 0 ? <div className="empty-state">Belum ada laporan yang cocok.</div> : <IncidentTable incidents={filteredIncidents} onPrint={handleReportPrint} onEdit={(incident) => { setReportActionError(""); setEditingIncident(incident); }} onDelete={(incident) => void handleDeleteIncident(incident)} deletingId={reportActionId} compact manage />}
                 <div className="table-footnote"><span><i /> Unit: {profile.unit}</span><span>Akses akun Pelapor</span></div>
               </section>
             </div>
           )}
+
+          {page === "quality" && printingIncident && <ReportPrintSheet {...printingIncident} />}
         </div>
       </section>
 
+      {editingIncident && supabase && (
+        <IncidentEditDialog
+          incident={editingIncident}
+          unit={profile.unit}
+          supabase={supabase}
+          submitting={editSubmitting}
+          error={reportActionError}
+          onClose={() => {
+            if (!editSubmitting) {
+              setEditingIncident(null);
+              setReportActionError("");
+            }
+          }}
+          onSubmit={handleEditSubmit}
+        />
+      )}
     </main>
+  );
+}
+
+function ReportPrintSheet({
+  incident,
+  attachmentImageUrl,
+  reporterSignatureUrl,
+  receiverSignatureUrl,
+}: PrintingIncident) {
+  const report = incident.report;
+  const incidentTypeLabels: Record<string, string> = {
+    KPC: "Kondisi Potensial Cedera (KPC)",
+    KNC: "Kejadian Nyaris Cedera (KNC)",
+    KTC: "Kejadian Tidak Cedera (KTC)",
+    KTD: "Kejadian Tidak Diharapkan (KTD)",
+    Sentinel: "Kejadian Sentinel",
+  };
+  const impactLabels: Record<string, string> = {
+    "1": "Tidak ada cedera",
+    "2": "Cedera ringan",
+    "3": "Cedera sedang / reversibel",
+    "4": "Cedera berat / irreversibel",
+    "5": "Kematian",
+  };
+  const probabilityLabels: Record<string, string> = {
+    "1": "Sangat jarang (>5 tahun/kali)",
+    "2": "Jarang (>2–5 tahun/kali)",
+    "3": "Mungkin (1–2 tahun/kali)",
+    "4": "Sering (beberapa kali/tahun)",
+    "5": "Sangat sering (tiap minggu/bulan)",
+  };
+  const attachmentName = incident.attachmentPath?.split("/").pop();
+
+  return (
+    <section id="report-print-sheet" className="report-print-sheet" aria-label="Lembar cetak laporan IKP">
+      <PrintLetterhead
+        title="LAPORAN INSIDEN KESELAMATAN PASIEN"
+        subtitle={`Salinan laporan tersimpan — ${incident.id}`}
+      />
+      <table className="print-meta-table">
+        <tbody>
+          <tr><th>ID laporan</th><td>{incident.id}</td><th>Status</th><td>{incident.status}</td></tr>
+          <tr><th>Unit pelapor</th><td>{incident.room}</td><th>Tanggal melapor</th><td>{formatPrintDate(incident.reportedAt)}</td></tr>
+        </tbody>
+      </table>
+
+      <h2 className="print-section-title">01. Data Pasien</h2>
+      <table className="investigation-print-table report-print-table">
+        <tbody>
+          <tr><th>Nama pasien</th><td>{report.patient_name}</td><th>Nomor rekam medis</th><td>{report.medical_record_number}</td></tr>
+          <tr><th>Ruangan / unit</th><td>{incident.room}</td><th>Umur</th><td>{report.patient_age}</td></tr>
+          <tr><th>Kelompok umur</th><td>{report.age_group}</td><th>Jenis kelamin</th><td>{report.gender}</td></tr>
+          <tr><th>Penanggung biaya</th><td colSpan={3}>{report.payer}</td></tr>
+        </tbody>
+      </table>
+
+      <h2 className="print-section-title">02. Rincian Kejadian</h2>
+      <table className="investigation-print-table report-print-table">
+        <tbody>
+          <tr><th>Tanggal insiden</th><td>{formatPrintDate(report.incident_date)}</td><th>Waktu insiden</th><td>{report.incident_time.slice(0, 5)}</td></tr>
+          <tr><th>Jenis insiden</th><td>{incidentTypeLabels[report.incident_type] ?? report.incident_type}</td><th>Insiden menyangkut</th><td>{report.incident_concerns}</td></tr>
+          <tr><th>Terkait pelayanan / pemeriksaan</th><td colSpan={3}>{report.related_service}</td></tr>
+          <tr><th>Insiden (ringkasan)</th><td colSpan={3} className="print-text-cell">{report.incident_summary}</td></tr>
+          <tr><th>Kronologi kejadian</th><td colSpan={3} className="print-text-cell">{report.chronology}</td></tr>
+          <tr><th>Dampak terhadap pasien</th><td>{impactLabels[report.impact] ?? report.impact}</td><th>Probabilitas</th><td>{probabilityLabels[report.probability] ?? report.probability}</td></tr>
+          <tr><th>Grading risiko</th><td>{incident.grade}</td><th>Lokasi kejadian</th><td>{report.incident_location}</td></tr>
+          <tr><th>Departemen terkait</th><td colSpan={3}>{report.responsible_department}</td></tr>
+        </tbody>
+      </table>
+
+      <h2 className="print-section-title">03. Tindakan dan Pencegahan</h2>
+      <table className="investigation-print-table report-print-table">
+        <tbody>
+          <tr><th>Tindakan segera</th><td colSpan={3} className="print-text-cell">{report.immediate_action}</td></tr>
+          <tr><th>Dilakukan oleh</th><td>{report.action_taken_by}</td><th>Pernah terjadi sebelumnya?</th><td>{report.happened_before ? "Ya" : "Tidak"}</td></tr>
+          <tr><th>Tindakan pencegahan sebelumnya</th><td colSpan={3} className="print-text-cell">{report.previous_prevention || "Tidak ada keterangan."}</td></tr>
+        </tbody>
+      </table>
+
+      <h2 className="print-section-title">04. Identitas Pelapor dan Penerima</h2>
+      <table className="investigation-print-table report-print-table">
+        <tbody>
+          <tr><th>Nama pembuat laporan</th><td>{report.reporter_name}</td><th>Nama penerima laporan</th><td>{incident.receiverName || "\u00a0"}</td></tr>
+          <tr>
+            <th>Paraf pembuat laporan</th>
+            <td className="signature-print-cell">
+              {reporterSignatureUrl ? <img src={reporterSignatureUrl} alt="Tanda tangan pembuat laporan" /> : "Belum ditandatangani"}
+            </td>
+            <th>Paraf penerima laporan</th>
+            <td className="signature-print-cell">
+              {receiverSignatureUrl ? <img src={receiverSignatureUrl} alt="Tanda tangan penerima laporan" /> : "Belum ditandatangani"}
+            </td>
+          </tr>
+          <tr><th>Tanggal lapor</th><td>{formatPrintDate(incident.reportedAt)}</td><th>Tanggal terima</th><td>{formatPrintDate(incident.receivedAt) || "\u00a0"}</td></tr>
+          <tr><th>Orang pertama yang melapor</th><td colSpan={3}>{report.first_reporter}</td></tr>
+        </tbody>
+      </table>
+
+      <h2 className="print-section-title">05. Lampiran</h2>
+      <div className="report-attachment-print">
+        {attachmentName ? (
+          <>
+            <p>Nama berkas: {attachmentName}</p>
+            {attachmentImageUrl ? (
+              <img src={attachmentImageUrl} alt={`Lampiran gambar untuk laporan ${incident.id}`} />
+            ) : (
+              <p>Lampiran ini bukan gambar dan perlu dibuka terpisah: {attachmentName}</p>
+            )}
+          </>
+        ) : <p>Tidak ada lampiran.</p>}
+      </div>
+    </section>
+  );
+}
+
+type TimelineEntry = {
+  time: string;
+  event: string;
+  additionalInformation: string;
+  goodPractice: string;
+  problem: string;
+};
+
+type InvestigationAction = { action: string; owner: string; date: string };
+type RecommendationPeriod = "short_term" | "medium_term" | "long_term";
+type InvestigationRecommendation = {
+  period: RecommendationPeriod;
+  recommendation: string;
+  owner: string;
+  date: string;
+};
+
+type AiInvestigationSuggestion = {
+  problemCategory: "CMP" | "SDP" | "";
+  problem: string;
+  immediateCause: string;
+  rootCause: string;
+  contributorComponent: string;
+  contributorSubcomponent: string;
+  actions: string[];
+  recommendations: {
+    shortTerm: string;
+    mediumTerm: string;
+    longTerm: string;
+  };
+  questions: string[];
+};
+
+type InvestigationRecord = {
+  id: string;
+  report_id: string;
+  problem_category: "CMP" | "SDP" | null;
+  problem: string;
+  immediate_cause: string;
+  root_cause: string;
+  contributor_component: string;
+  contributor_subcomponent: string;
+  manager_name: string;
+  investigation_start_date: string;
+  investigation_end_date: string | null;
+  investigation_complete: boolean | null;
+  needs_further_investigation: boolean | null;
+  revised_grade: Grade | null;
+  timeline_entries: TimelineEntry[] | null;
+  action_entries: InvestigationAction[] | null;
+  recommendation_entries: InvestigationRecommendation[] | null;
+};
+
+const recommendationPeriods: { value: RecommendationPeriod; label: string }[] = [
+  { value: "short_term", label: "Jangka pendek" },
+  { value: "medium_term", label: "Jangka menengah" },
+  { value: "long_term", label: "Jangka panjang" },
+];
+
+function emptyTimelineEntry(): TimelineEntry {
+  return { time: "", event: "", additionalInformation: "", goodPractice: "", problem: "" };
+}
+
+function emptyAction(): InvestigationAction {
+  return { action: "", owner: "", date: "" };
+}
+
+function emptyRecommendation(period: RecommendationPeriod): InvestigationRecommendation {
+  return { period, recommendation: "", owner: "", date: "" };
+}
+
+function formatPrintDate(value: string | null | undefined): string {
+  if (!value) return "";
+  const date = new Date(`${value.slice(0, 10)}T12:00:00`);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString("id-ID");
+}
+
+function getJakartaDate(): string {
+  const dateParts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const parts = Object.fromEntries(dateParts.map(({ type, value }) => [type, value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function signatureDataUrlToBlob(dataUrl: string): Blob {
+  const match = /^data:image\/png;base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl);
+  if (!match) throw new Error("Tanda tangan tidak valid. Hapus lalu gambar kembali.");
+
+  const binary = window.atob(match[1]);
+  if (binary.length > 2 * 1024 * 1024) throw new Error("Ukuran gambar tanda tangan terlalu besar.");
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return new Blob([bytes.buffer], { type: "image/png" });
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function anonymizeIncidentText(value: string, identifiers: string[]): string {
+  let result = value;
+  for (const identifier of identifiers.filter(Boolean)) {
+    result = result.replace(new RegExp(escapeRegExp(identifier), "gi"), "[IDENTITAS DIHAPUS]");
+  }
+  return result
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[EMAIL DIHAPUS]")
+    .replace(/\b(?:\+?62|0)[\s().-]*\d(?:[\s().-]*\d){7,13}\b/g, "[NOMOR TELEPON DIHAPUS]")
+    .replace(/\b\d{8,}\b/g, "[NOMOR IDENTITAS DIHAPUS]");
+}
+
+function createAiContext(incident: Incident): string {
+  const report = incident.report;
+  const impactLabels: Record<string, string> = {
+    "1": "Tidak ada cedera",
+    "2": "Cedera ringan",
+    "3": "Cedera sedang",
+    "4": "Cedera berat",
+    "5": "Kematian",
+  };
+  const probabilityLabels: Record<string, string> = {
+    "1": "Sangat jarang",
+    "2": "Jarang",
+    "3": "Mungkin",
+    "4": "Sering",
+    "5": "Sangat sering",
+  };
+  const identifiers = [
+    report.patient_name,
+    report.medical_record_number,
+    report.reporter_name,
+  ];
+  const anonymize = (value: string) => anonymizeIncidentText(value, identifiers);
+  const lines = [
+    `Jenis insiden: ${report.incident_type}`,
+    report.related_service && `Pelayanan terkait: ${anonymize(report.related_service)}`,
+    report.incident_location && `Lokasi kejadian: ${anonymize(report.incident_location)}`,
+    impactLabels[report.impact] && `Dampak: ${impactLabels[report.impact]}`,
+    probabilityLabels[report.probability] && `Probabilitas: ${probabilityLabels[report.probability]}`,
+    report.incident_summary && `Ringkasan insiden: ${anonymize(report.incident_summary)}`,
+    report.chronology && `Kronologi: ${anonymize(report.chronology)}`,
+    report.immediate_action && `Tindakan segera: ${anonymize(report.immediate_action)}`,
+    report.happened_before && report.previous_prevention
+      ? `Pencegahan sebelumnya: ${anonymize(report.previous_prevention)}`
+      : "",
+  ];
+  return lines.filter((line): line is string => Boolean(line)).join("\n");
+}
+
+function SimpleInvestigationPage({
+  supabase,
+  session,
+  unit,
+}: {
+  supabase: ReturnType<typeof createSupabaseBrowserClient>;
+  session: Session;
+  unit: string;
+}) {
+  const [availableReports, setAvailableReports] = useState<Incident[]>([]);
+  const [reportsLoading, setReportsLoading] = useState(true);
+  const [selectedReportId, setSelectedReportId] = useState("");
+  const [timelineEntries, setTimelineEntries] = useState<TimelineEntry[]>([
+    emptyTimelineEntry(),
+    emptyTimelineEntry(),
+    emptyTimelineEntry(),
+  ]);
+  const [problemCategory, setProblemCategory] = useState<"CMP" | "SDP" | "">("");
+  const [problem, setProblem] = useState("");
+  const [immediateCause, setImmediateCause] = useState("");
+  const [rootCause, setRootCause] = useState("");
+  const [contributorComponent, setContributorComponent] = useState("");
+  const [contributorSubcomponent, setContributorSubcomponent] = useState("");
+  const [actions, setActions] = useState<InvestigationAction[]>([emptyAction()]);
+  const [recommendations, setRecommendations] = useState<InvestigationRecommendation[]>(
+    recommendationPeriods.map(({ value }) => emptyRecommendation(value)),
+  );
+  const [managerName, setManagerName] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [investigationComplete, setInvestigationComplete] = useState("");
+  const [needsFurtherInvestigation, setNeedsFurtherInvestigation] = useState("");
+  const [revisedGrade, setRevisedGrade] = useState<Grade | "">("");
+  const [savedRecord, setSavedRecord] = useState<InvestigationRecord | null>(null);
+  const [loadingRecord, setLoadingRecord] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [aiContext, setAiContext] = useState("");
+  const [aiConsent, setAiConsent] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const [aiSuggestion, setAiSuggestion] = useState<AiInvestigationSuggestion | null>(null);
+
+  const selectedIncident = availableReports.find((incident) => incident.databaseId === selectedReportId) ?? null;
+
+  useEffect(() => {
+    let active = true;
+    setReportsLoading(true);
+    setError("");
+
+    void supabase
+      .from("incident_reports")
+      .select("*")
+      .eq("room", unit)
+      .in("status", ["submitted", "investigating"])
+      .order("reported_at", { ascending: false })
+      .then(({ data, error: loadError }) => {
+        if (!active) return;
+        if (loadError) {
+          setError(`Gagal memuat laporan untuk investigasi: ${loadError.message}`);
+          setReportsLoading(false);
+          return;
+        }
+
+        const reports = (data ?? [])
+          .map((row) => mapIncidentRecord(row as IncidentReportRecord))
+          .filter((incident) => incident.grade === "BIRU" || incident.grade === "HIJAU");
+        setAvailableReports(reports);
+        setReportsLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [supabase, unit]);
+
+  useEffect(() => {
+    let active = true;
+    setError("");
+    setNotice("");
+    setSavedRecord(null);
+    setAiContext("");
+    setAiConsent(false);
+    setAiError("");
+    setAiSuggestion(null);
+
+    if (!selectedReportId) {
+      setLoadingRecord(false);
+      setTimelineEntries([emptyTimelineEntry(), emptyTimelineEntry(), emptyTimelineEntry()]);
+      setProblemCategory("");
+      setProblem("");
+      setImmediateCause("");
+      setRootCause("");
+      setContributorComponent("");
+      setContributorSubcomponent("");
+      setActions([emptyAction()]);
+      setRecommendations(recommendationPeriods.map(({ value }) => emptyRecommendation(value)));
+      setManagerName("");
+      setStartDate("");
+      setEndDate("");
+      setInvestigationComplete("");
+      setNeedsFurtherInvestigation("");
+      setRevisedGrade("");
+      return () => {
+        active = false;
+      };
+    }
+
+    setTimelineEntries([emptyTimelineEntry(), emptyTimelineEntry(), emptyTimelineEntry()]);
+    setProblemCategory("");
+    setProblem("");
+    setImmediateCause("");
+    setRootCause("");
+    setContributorComponent("");
+    setContributorSubcomponent("");
+    setActions([emptyAction()]);
+    setRecommendations(recommendationPeriods.map(({ value }) => emptyRecommendation(value)));
+    setManagerName("");
+    setStartDate("");
+    setEndDate("");
+    setInvestigationComplete("");
+    setNeedsFurtherInvestigation("");
+    setRevisedGrade("");
+    setLoadingRecord(true);
+    void supabase
+      .from("ikp_investigations")
+      .select("*")
+      .eq("report_id", selectedReportId)
+      .maybeSingle()
+      .then(({ data, error: loadError }) => {
+        if (!active) return;
+        if (loadError) {
+          setError(`Gagal memeriksa investigasi sebelumnya: ${loadError.message}`);
+          setLoadingRecord(false);
+          return;
+        }
+
+        if (data) {
+          const record = data as InvestigationRecord;
+          setSavedRecord(record);
+          setTimelineEntries(record.timeline_entries?.length ? record.timeline_entries : [emptyTimelineEntry()]);
+          setProblemCategory(record.problem_category ?? "");
+          setProblem(record.problem);
+          setImmediateCause(record.immediate_cause);
+          setRootCause(record.root_cause);
+          setContributorComponent(record.contributor_component);
+          setContributorSubcomponent(record.contributor_subcomponent);
+          setActions(record.action_entries?.length ? record.action_entries : [emptyAction()]);
+          setRecommendations(
+            record.recommendation_entries?.length
+              ? record.recommendation_entries
+              : recommendationPeriods.map(({ value }) => emptyRecommendation(value)),
+          );
+          setManagerName(record.manager_name);
+          setStartDate(record.investigation_start_date?.slice(0, 10) ?? "");
+          setEndDate(record.investigation_end_date?.slice(0, 10) ?? "");
+          setInvestigationComplete(
+            record.investigation_complete === null ? "" : record.investigation_complete ? "ya" : "tidak",
+          );
+          setNeedsFurtherInvestigation(
+            record.needs_further_investigation === null ? "" : record.needs_further_investigation ? "ya" : "tidak",
+          );
+          setRevisedGrade(record.revised_grade ?? "");
+        }
+
+        setLoadingRecord(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedReportId, supabase]);
+
+  useEffect(() => {
+    if (!selectedIncident) return;
+    setAiContext(createAiContext(selectedIncident));
+    setAiConsent(false);
+    setAiError("");
+    setAiSuggestion(null);
+  }, [selectedIncident?.databaseId]);
+
+  function updateTimeline(index: number, key: keyof TimelineEntry, value: string) {
+    setTimelineEntries((current) =>
+      current.map((entry, entryIndex) => entryIndex === index ? { ...entry, [key]: value } : entry),
+    );
+  }
+
+  function updateAction(index: number, key: keyof InvestigationAction, value: string) {
+    setActions((current) =>
+      current.map((entry, entryIndex) => entryIndex === index ? { ...entry, [key]: value } : entry),
+    );
+  }
+
+  function updateRecommendation(
+    index: number,
+    key: Exclude<keyof InvestigationRecommendation, "period">,
+    value: string,
+  ) {
+    setRecommendations((current) =>
+      current.map((entry, entryIndex) => entryIndex === index ? { ...entry, [key]: value } : entry),
+    );
+  }
+
+  async function generateAiSuggestions() {
+    if (!selectedIncident) {
+      setAiError("Pilih laporan terlebih dahulu.");
+      return;
+    }
+    if (!aiConsent) {
+      setAiError("Konfirmasikan bahwa konteks sudah dianonimkan.");
+      return;
+    }
+    if (aiContext.trim().length < 20 || aiContext.trim().length > 4000) {
+      setAiError("Konteks anonim harus berisi 20–4.000 karakter.");
+      return;
+    }
+
+    setAiBusy(true);
+    setAiError("");
+    setAiSuggestion(null);
+    try {
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError) throw new Error(`Gagal memeriksa sesi login: ${sessionError.message}`);
+      if (!sessionData.session) throw new Error("Sesi login sudah berakhir. Silakan login kembali.");
+
+      const sendRequest = (accessToken: string) => fetch("/api/investigation/suggestions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          reportId: selectedIncident.databaseId,
+          context: aiContext.trim(),
+          deidentified: aiConsent,
+        }),
+      });
+
+      const originalAccessToken = sessionData.session.access_token;
+      let response = await sendRequest(originalAccessToken);
+      if (response.status === 401) {
+        const authResponse = await response.clone().json().catch(() => null) as { error?: unknown } | null;
+        const serverAuthError = typeof authResponse?.error === "string" ? authResponse.error : "";
+        if (serverAuthError.startsWith("Token sesi tidak diterima")) {
+          throw new Error(serverAuthError);
+        }
+
+        const { data: latest, error: latestError } = await supabase.auth.getSession();
+        if (latestError) throw new Error(`Gagal memeriksa sesi terbaru: ${latestError.message}`);
+        let retrySession = latest.session;
+        if (!retrySession) {
+          throw new Error("Sesi login tidak ditemukan. Silakan keluar lalu login kembali.");
+        }
+
+        if (retrySession.access_token === originalAccessToken) {
+          const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession({
+            refresh_token: retrySession.refresh_token,
+          });
+          if (refreshError) {
+            throw new Error(
+              `Server menolak sesi (${serverAuthError || "HTTP 401"}); sesi gagal diperbarui: ${refreshError.message}`,
+            );
+          }
+          if (!refreshed.session) {
+            throw new Error(`Server menolak sesi (${serverAuthError || "HTTP 401"}); Supabase tidak mengembalikan sesi baru.`);
+          }
+          retrySession = refreshed.session;
+        }
+        response = await sendRequest(retrySession.access_token);
+      }
+      const result = await response.json() as {
+        error?: string;
+        suggestion?: AiInvestigationSuggestion;
+      };
+
+      if (!response.ok) {
+        throw new Error(result.error || `Permintaan AI gagal (HTTP ${response.status}).`);
+      }
+      if (!result.suggestion || typeof result.suggestion.problem !== "string") {
+        throw new Error("Respons AI tidak memiliki format saran yang valid.");
+      }
+      setAiSuggestion(result.suggestion);
+    } catch (requestError) {
+      setAiError(requestError instanceof Error ? requestError.message : "Gagal meminta saran AI.");
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  function applyAiSuggestions() {
+    if (!aiSuggestion) return;
+    setProblemCategory((current) => current || aiSuggestion.problemCategory);
+    setProblem((current) => current.trim() ? current : aiSuggestion.problem);
+    setImmediateCause((current) => current.trim() ? current : aiSuggestion.immediateCause);
+    setRootCause((current) => current.trim() ? current : aiSuggestion.rootCause);
+    setContributorComponent((current) => current.trim() ? current : aiSuggestion.contributorComponent);
+    setContributorSubcomponent((current) => current.trim() ? current : aiSuggestion.contributorSubcomponent);
+
+    setActions((current) => {
+      const next = [...current];
+      aiSuggestion.actions.forEach((action) => {
+        const emptyIndex = next.findIndex((entry) => !entry.action.trim());
+        if (emptyIndex >= 0) {
+          next[emptyIndex] = { ...next[emptyIndex], action };
+        } else if (next.length < 5) {
+          next.push({ ...emptyAction(), action });
+        }
+      });
+      return next;
+    });
+
+    const suggestedRecommendations: Record<RecommendationPeriod, string> = {
+      short_term: aiSuggestion.recommendations.shortTerm,
+      medium_term: aiSuggestion.recommendations.mediumTerm,
+      long_term: aiSuggestion.recommendations.longTerm,
+    };
+    setRecommendations((current) =>
+      current.map((entry) =>
+        entry.recommendation.trim()
+          ? entry
+          : { ...entry, recommendation: suggestedRecommendations[entry.period] },
+      ),
+    );
+    setNotice("Saran AI disalin ke kolom yang masih kosong. Periksa dan sesuaikan sebelum disimpan.");
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedIncident || !session.user.id) {
+      setError("Pilih laporan yang akan diinvestigasi terlebih dahulu.");
+      return;
+    }
+    if (savedRecord) {
+      setError("Investigasi ini sudah tersimpan dan tidak dapat dibuat ulang.");
+      return;
+    }
+
+    setSaving(true);
+    setError("");
+    setNotice("");
+    const actionSummary = actions
+      .filter((entry) => entry.action.trim())
+      .map((entry) => entry.action.trim())
+      .join("\n");
+    const actionOwnerSummary = actions
+      .filter((entry) => entry.owner.trim())
+      .map((entry) => entry.owner.trim())
+      .join("\n");
+    const recommendationFor = (period: RecommendationPeriod) =>
+      recommendations.find((entry) => entry.period === period)?.recommendation.trim() ?? "";
+
+    const payload = {
+      report_id: selectedIncident.databaseId,
+      created_by: session.user.id,
+      timeline: JSON.stringify(timelineEntries),
+      timeline_entries: timelineEntries,
+      problem_category: problemCategory,
+      problem: problem.trim(),
+      immediate_cause: immediateCause.trim(),
+      root_cause: rootCause.trim(),
+      contributor_component: contributorComponent.trim(),
+      contributor_subcomponent: contributorSubcomponent.trim(),
+      action_taken: actionSummary,
+      action_owner: actionOwnerSummary,
+      action_date: actions.find((entry) => entry.date)?.date || null,
+      action_entries: actions,
+      recommendation_short_term: recommendationFor("short_term"),
+      recommendation_medium_term: recommendationFor("medium_term"),
+      recommendation_long_term: recommendationFor("long_term"),
+      recommendation_entries: recommendations,
+      manager_name: managerName.trim(),
+      investigation_start_date: startDate,
+      investigation_end_date: endDate || null,
+      investigation_complete: investigationComplete ? investigationComplete === "ya" : null,
+      needs_further_investigation: needsFurtherInvestigation ? needsFurtherInvestigation === "ya" : null,
+      revised_grade: revisedGrade || null,
+    };
+
+    const { data, error: saveError } = await supabase
+      .from("ikp_investigations")
+      .insert(payload)
+      .select("*")
+      .single();
+
+    setSaving(false);
+    if (saveError) {
+      setError(`Investigasi gagal disimpan: ${saveError.message}`);
+      return;
+    }
+
+    setSavedRecord(data as InvestigationRecord);
+    setNotice("Lembar investigasi berhasil disimpan dan siap dicetak.");
+  }
+
+  return (
+    <div className="page-stack investigation-page">
+      <div className="page-heading-row no-print">
+        <div>
+          <div className="eyebrow"><span className="eyebrow-line" /> TINDAK LANJUT LAPORAN</div>
+          <h1>Lembar kerja <span>investigasi sederhana</span></h1>
+          <p className="page-lead">Untuk laporan risiko Biru/Hijau di unit {unit}. Data dibatasi oleh hak akses Supabase.</p>
+        </div>
+        <button className="button button-secondary" type="button" onClick={() => window.print()} disabled={!selectedIncident || loadingRecord}>
+          Cetak / Simpan PDF
+        </button>
+      </div>
+
+      <div className="notice-banner notice-blue no-print">
+        <Icon name="shield" />
+        <div>
+          <strong>LEMBAR KERJA INVESTIGASI SEDERHANA</strong>
+          <span>Untuk Bands Risiko Biru/Hijau RSD Merah Putih Kab Magelang. Pengguna akun unit dapat mengisi form; tuliskan nama penanggung jawab.</span>
+        </div>
+      </div>
+
+      <details className="investigation-guidance no-print">
+        <summary>Panduan pengisian berdasarkan lembar Word</summary>
+        <div className="guidance-grid">
+          <div>
+            <strong>Tabular timeline</strong>
+            <p>Susun fakta sesuai urutan waktu. Catat kejadian, informasi pendukung, praktik baik/pengaman yang berjalan, dan masalah yang ditemukan. Jangan menebak waktu atau mengisi fakta yang tidak diketahui.</p>
+          </div>
+          <div>
+            <strong>Masalah, penyebab, dan faktor kontributor</strong>
+            <p>Pilih CMP atau SDP sesuai definisi resmi dalam pedoman PMKP rumah sakit, lalu jelaskan kesenjangan prosesnya. Penyebab langsung adalah hal terdekat sebelum kejadian; akar masalah mencari kondisi sistem yang melatarbelakangi, bukan menyalahkan individu.</p>
+          </div>
+          <div>
+            <strong>Komponen dan subkomponen</strong>
+            <p>Kelompokkan faktor yang berkontribusi ke komponen dan rincian subkomponen sesuai taksonomi investigasi yang berlaku di rumah sakit. Jika belum yakin, konfirmasikan dengan PMKP.</p>
+          </div>
+          <div>
+            <strong>Tindakan dan rekomendasi</strong>
+            <p>Tindakan mencatat apa yang sudah dilakukan. Rekomendasi berisi perbaikan berikutnya; lembar Word menyarankan maksimal tiga, dibagi jangka pendek, menengah, dan panjang, masing-masing dengan penanggung jawab serta tanggal.</p>
+          </div>
+          <div>
+            <strong>Pengesahan dan manajemen risiko</strong>
+            <p>Isi nama Manager/Kepala Bagian/Kepala Unit, tanggal mulai/selesai, dan lengkapi tanda tangan pada hasil cetak. Tandai kelengkapan serta kebutuhan investigasi lanjut berdasarkan bukti; grading ulang bukan keputusan otomatis AI.</p>
+          </div>
+          <div>
+            <strong>Bantuan AI</strong>
+            <p>Saran AI adalah hipotesis untuk membantu diskusi. Periksa konteks yang terisi otomatis, hapus identitas yang tersisa, lalu verifikasi setiap saran dengan kronologi dan bukti sebelum diterapkan.</p>
+          </div>
+        </div>
+      </details>
+
+      <section className="panel no-print">
+        <Field label="Pilih laporan risiko Biru/Hijau">
+          <select
+            required
+            value={selectedReportId}
+            disabled={reportsLoading}
+            onChange={(event) => setSelectedReportId(event.target.value)}
+          >
+            <option value="">Pilih laporan untuk ditindaklanjuti</option>
+            {availableReports.map((incident) => (
+              <option key={incident.databaseId} value={incident.databaseId}>
+                {incident.id} — {incident.patient} — {incident.incident}
+              </option>
+            ))}
+          </select>
+        </Field>
+        {error && !selectedIncident && <p className="auth-error form-error" role="alert">{error}</p>}
+        {reportsLoading && <p className="investigation-help">Memuat laporan Biru/Hijau unit ini...</p>}
+        {!reportsLoading && availableReports.length === 0 && <p className="investigation-help">Belum ada laporan Biru/Hijau yang dapat diinvestigasi.</p>}
+      </section>
+
+      {selectedIncident && (
+        <form className="form-card no-print investigation-form" onSubmit={handleSubmit}>
+          <div className="investigation-form-toolbar">
+            <div>
+              <strong>{selectedIncident.id}</strong>
+              <span>{selectedIncident.incident} · {selectedIncident.patient} · {selectedIncident.grade}</span>
+            </div>
+            {savedRecord && <span className="saved-badge">Tersimpan</span>}
+          </div>
+
+          <section className="ai-assistant-panel">
+            <div className="ai-assistant-heading">
+              <div>
+                <strong>Bantuan AI Groq</strong>
+                <span>Saran untuk ditinjau; AI tidak mengisi kronologi, waktu, nama penanggung jawab, atau tanggal.</span>
+              </div>
+              <span className="ai-assistant-mark">AI</span>
+            </div>
+            <Field
+              label="Pratinjau konteks AI dari laporan terpilih"
+              hint={`Terisi otomatis dari laporan; nama pasien/pelapor, No. MR, surel, dan nomor panjang disamarkan. Periksa identitas lain yang mungkin tertulis (${aiContext.length}/4.000 karakter).`}
+            >
+              <textarea
+                rows={4}
+                maxLength={4000}
+                value={aiContext}
+                onChange={(event) => {
+                  setAiContext(event.target.value);
+                  setAiSuggestion(null);
+                }}
+                placeholder="Pilih laporan untuk mengisi pratinjau konteks secara otomatis..."
+                disabled={Boolean(savedRecord) || aiBusy}
+              />
+            </Field>
+            <label className="ai-consent">
+              <input
+                type="checkbox"
+                checked={aiConsent}
+                onChange={(event) => setAiConsent(event.target.checked)}
+                disabled={Boolean(savedRecord) || aiBusy}
+              />
+              <span>Saya telah memeriksa pratinjau dan menghapus identitas yang masih tersisa. Saya menyetujui konteks anonim ini dikirim ke Groq.</span>
+            </label>
+            <div className="ai-assistant-actions">
+              <button
+                className="button button-primary"
+                type="button"
+                onClick={() => void generateAiSuggestions()}
+                disabled={aiBusy || Boolean(savedRecord) || !aiConsent || aiContext.trim().length < 20 || aiContext.trim().length > 4000}
+              >
+                {aiBusy ? "Meminta saran..." : "Buat saran AI"}
+              </button>
+              <span>Hanya konteks anonim dan band risiko yang dikirim; data laporan dan identitas tidak dikirim.</span>
+            </div>
+            {aiError && <p className="auth-error form-error" role="alert">{aiError}</p>}
+            {aiSuggestion && (
+              <div className="ai-suggestion-card" aria-live="polite">
+                <strong>Saran awal — verifikasi dengan fakta dan kebijakan rumah sakit</strong>
+                {aiSuggestion.problemCategory && <p><b>Kategori:</b> {aiSuggestion.problemCategory}</p>}
+                {aiSuggestion.problem && <p><b>Masalah:</b> {aiSuggestion.problem}</p>}
+                {aiSuggestion.immediateCause && <p><b>Kemungkinan penyebab langsung:</b> {aiSuggestion.immediateCause}</p>}
+                {aiSuggestion.rootCause && <p><b>Hipotesis akar masalah:</b> {aiSuggestion.rootCause}</p>}
+                {aiSuggestion.contributorComponent && <p><b>Komponen kontributor:</b> {aiSuggestion.contributorComponent}</p>}
+                {aiSuggestion.contributorSubcomponent && <p><b>Subkomponen:</b> {aiSuggestion.contributorSubcomponent}</p>}
+                {aiSuggestion.actions.length > 0 && (
+                  <div><b>Usulan tindakan</b><ul>{aiSuggestion.actions.map((action, index) => <li key={`ai-action-${index}`}>{action}</li>)}</ul></div>
+                )}
+                <div className="ai-recommendation-preview">
+                  <b>Rekomendasi bertahap</b>
+                  {aiSuggestion.recommendations.shortTerm && <p><b>Pendek:</b> {aiSuggestion.recommendations.shortTerm}</p>}
+                  {aiSuggestion.recommendations.mediumTerm && <p><b>Menengah:</b> {aiSuggestion.recommendations.mediumTerm}</p>}
+                  {aiSuggestion.recommendations.longTerm && <p><b>Panjang:</b> {aiSuggestion.recommendations.longTerm}</p>}
+                </div>
+                {aiSuggestion.questions.length > 0 && (
+                  <div><b>Hal yang perlu diklarifikasi</b><ul>{aiSuggestion.questions.map((question, index) => <li key={`ai-question-${index}`}>{question}</li>)}</ul></div>
+                )}
+                <button className="button button-secondary" type="button" onClick={applyAiSuggestions} disabled={Boolean(savedRecord)}>
+                  Terapkan hanya ke kolom yang masih kosong
+                </button>
+              </div>
+            )}
+          </section>
+
+          {loadingRecord ? (
+            <div className="empty-state">Memeriksa investigasi sebelumnya...</div>
+          ) : (
+            <fieldset className="investigation-fields" disabled={Boolean(savedRecord) || saving}>
+              <FormSection number="01" title="Tabular timeline" description="Susun kronologi faktual dari laporan terpilih. Satu baris untuk setiap tahap kejadian.">
+                <div className="investigation-rows">
+                  {timelineEntries.map((entry, index) => (
+                    <div className="investigation-row-card" key={`timeline-${index}`}>
+                      <strong>Tahap {index + 1}</strong>
+                      <div className="form-grid">
+                        <Field label="Waktu" hint="Gunakan waktu yang tercatat; jangan memperkirakan."><input type="text" value={entry.time} onChange={(event) => updateTimeline(index, "time", event.target.value)} placeholder="Contoh: 08.30" /></Field>
+                        <Field label="Kejadian" hint="Tuliskan apa yang terjadi secara faktual dan berurutan."><textarea rows={2} value={entry.event} onChange={(event) => updateTimeline(index, "event", event.target.value)} /></Field>
+                        <Field label="Informasi tambahan" hint="Kondisi, komunikasi, alat, atau prosedur yang relevan."><textarea rows={2} value={entry.additionalInformation} onChange={(event) => updateTimeline(index, "additionalInformation", event.target.value)} /></Field>
+                        <Field label="Good Practice" hint="Pengaman atau praktik yang berjalan baik dan membantu mencegah dampak."><textarea rows={2} value={entry.goodPractice} onChange={(event) => updateTimeline(index, "goodPractice", event.target.value)} /></Field>
+                        <Field label="Masalah (CMP/SDP)" hint="Kesenjangan antara proses yang seharusnya dan yang terjadi."><textarea rows={2} value={entry.problem} onChange={(event) => updateTimeline(index, "problem", event.target.value)} /></Field>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {timelineEntries.length < 8 && (
+                  <button className="button button-secondary no-print" type="button" onClick={() => setTimelineEntries((current) => [...current, emptyTimelineEntry()])}>
+                    <Icon name="plus" size={15} /> Tambah tahap
+                  </button>
+                )}
+              </FormSection>
+
+              <FormSection number="02" title="Analisis masalah" description="Telusuri penyebab langsung, akar masalah, dan faktor kontributor.">
+                <div className="form-grid">
+                  <Field label="Kategori masalah" hint="Pilih CMP atau SDP sesuai definisi resmi dalam pedoman PMKP rumah sakit.">
+                    <select required value={problemCategory} onChange={(event) => setProblemCategory(event.target.value === "SDP" ? "SDP" : event.target.value === "CMP" ? "CMP" : "")}>
+                      <option value="">Pilih CMP atau SDP</option>
+                      <option value="CMP">CMP</option>
+                      <option value="SDP">SDP</option>
+                    </select>
+                  </Field>
+                  <Field label="Masalah (CMP/SDP)" className="field-full" hint="Jelaskan masalah proses secara spesifik dan netral; hindari menyimpulkan kesalahan seseorang.">
+                    <textarea required rows={3} value={problem} onChange={(event) => setProblem(event.target.value)} />
+                  </Field>
+                  <Field label="Penyebab langsung (Immediate / Proximate causa)" hint="Faktor atau kejadian yang paling dekat dan langsung mendahului insiden.">
+                    <textarea rows={3} value={immediateCause} onChange={(event) => setImmediateCause(event.target.value)} />
+                  </Field>
+                  <Field label="Penyebab yang melatarbelakangi / akar masalah" hint="Cari kondisi sistem yang memungkinkan masalah terjadi atau berulang, bukan hanya gejala langsung.">
+                    <textarea rows={3} value={rootCause} onChange={(event) => setRootCause(event.target.value)} />
+                  </Field>
+                  <Field label="Faktor kontributor — komponen" hint="Kelompok faktor utama sesuai taksonomi investigasi yang digunakan rumah sakit.">
+                    <textarea rows={3} value={contributorComponent} onChange={(event) => setContributorComponent(event.target.value)} />
+                  </Field>
+                  <Field label="Faktor kontributor — subkomponen" hint="Rincian faktor di dalam komponen yang dipilih.">
+                    <textarea rows={3} value={contributorSubcomponent} onChange={(event) => setContributorSubcomponent(event.target.value)} />
+                  </Field>
+                </div>
+              </FormSection>
+
+              <FormSection number="03" title="Tindakan dan rekomendasi" description="Tuliskan tindakan serta rekomendasi jangka pendek, menengah, dan panjang.">
+                <div className="investigation-rows">
+                  {actions.map((entry, index) => (
+                    <div className="investigation-row-card" key={`action-${index}`}>
+                      <strong>Tindakan {index + 1}</strong>
+                      <div className="form-grid">
+                        <Field label="Tindakan yang dilakukan" hint="Catat tindakan yang sudah dilakukan, bukan rencana yang belum terlaksana."><textarea rows={2} value={entry.action} onChange={(event) => updateAction(index, "action", event.target.value)} /></Field>
+                        <Field label="Penanggung jawab" hint="Nama/unit yang benar-benar bertanggung jawab atas tindakan tersebut."><input value={entry.owner} onChange={(event) => updateAction(index, "owner", event.target.value)} /></Field>
+                        <Field label="Tanggal" hint="Tanggal tindakan dilakukan."><input type="date" value={entry.date} onChange={(event) => updateAction(index, "date", event.target.value)} /></Field>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {actions.length < 5 && (
+                  <button className="button button-secondary no-print" type="button" onClick={() => setActions((current) => [...current, emptyAction()])}>
+                    <Icon name="plus" size={15} /> Tambah tindakan
+                  </button>
+                )}
+                <div className="investigation-rows recommendation-list">
+                  {recommendations.map((entry, index) => (
+                    <div className="investigation-row-card" key={entry.period}>
+                      <strong>{recommendationPeriods[index]?.label}</strong>
+                      <div className="form-grid">
+                        <Field label="Rekomendasi" hint="Usulkan perbaikan yang spesifik, realistis, dan berorientasi pada sistem."><textarea rows={2} value={entry.recommendation} onChange={(event) => updateRecommendation(index, "recommendation", event.target.value)} /></Field>
+                        <Field label="Penanggung jawab" hint="Unit/orang yang akan melaksanakan rekomendasi."><input value={entry.owner} onChange={(event) => updateRecommendation(index, "owner", event.target.value)} /></Field>
+                        <Field label="Tanggal" hint="Target waktu pelaksanaan rekomendasi."><input type="date" value={entry.date} onChange={(event) => updateRecommendation(index, "date", event.target.value)} /></Field>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </FormSection>
+
+              <FormSection number="04" title="Pengesahan dan manajemen risiko" description="Lengkapi identitas penanggung jawab, status investigasi, dan grading ulang.">
+                <div className="form-grid">
+                  <Field label="Manager / Kepala Bagian / Kepala Unit">
+                    <input required value={managerName} onChange={(event) => setManagerName(event.target.value)} />
+                    <span className="field-hint">Nama pejabat yang mengesahkan dan bertanggung jawab atas lembar investigasi.</span>
+                  </Field>
+                  <Field label="Tanggal mulai investigasi">
+                    <input required type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} />
+                    <span className="field-hint">Tanggal investigasi mulai dilakukan.</span>
+                  </Field>
+                  <Field label="Tanggal selesai investigasi">
+                    <input type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} />
+                    <span className="field-hint">Isi setelah investigasi selesai; tanda tangan dilengkapi pada lembar cetak.</span>
+                  </Field>
+                  <Field label="Investigasi lengkap" hint="Pilih Ya bila analisis dan tindak lanjut awal sudah cukup terdokumentasi.">
+                    <select value={investigationComplete} onChange={(event) => setInvestigationComplete(event.target.value)}>
+                      <option value="">Belum ditentukan</option><option value="ya">Ya</option><option value="tidak">Tidak</option>
+                    </select>
+                  </Field>
+                  <Field label="Diperlukan investigasi lebih lanjut" hint="Pilih Ya bila masih ada pertanyaan/bukti penting yang perlu ditelusuri.">
+                    <select value={needsFurtherInvestigation} onChange={(event) => setNeedsFurtherInvestigation(event.target.value)}>
+                      <option value="">Belum ditentukan</option><option value="ya">Ya</option><option value="tidak">Tidak</option>
+                    </select>
+                  </Field>
+                  <Field label="Investigasi setelah grading ulang" hint="Pilih hasil penilaian ulang oleh petugas berwenang; bukan keluaran otomatis AI.">
+                    <select value={revisedGrade} onChange={(event) => {
+                      const value = event.target.value;
+                      setRevisedGrade(value === "HIJAU" || value === "KUNING" || value === "MERAH" ? value : "");
+                    }}>
+                      <option value="">Belum ditentukan</option><option value="HIJAU">Hijau</option><option value="KUNING">Kuning</option><option value="MERAH">Merah</option>
+                    </select>
+                  </Field>
+                </div>
+              </FormSection>
+            </fieldset>
+          )}
+
+          {error && <p className="auth-error form-error no-print" role="alert">{error}</p>}
+          {notice && <p className="investigation-success no-print" role="status">{notice}</p>}
+          {!loadingRecord && (
+            <div className="form-footer no-print">
+              <span><Icon name="shield" size={16} /> {savedRecord ? "Investigasi tersimpan dan tidak dapat diubah." : "Data investigasi ditautkan ke laporan terpilih."}</span>
+              <button className="button button-primary" type="submit" disabled={saving || Boolean(savedRecord)}>
+                {saving ? "Menyimpan..." : savedRecord ? "Sudah tersimpan" : "Simpan investigasi"}
+              </button>
+            </div>
+          )}
+        </form>
+      )}
+
+      {selectedIncident && (
+        <section id="investigation-print-sheet" className="investigation-print-sheet" aria-label="Lembar cetak investigasi">
+          <PrintLetterhead
+            title="LEMBAR KERJA INVESTIGASI SEDERHANA"
+            subtitle="Untuk Bands Risiko Biru/Hijau RSD Merah Putih Kab Magelang"
+          />
+          <table className="print-meta-table">
+            <tbody>
+              <tr><th>ID Laporan</th><td>{selectedIncident.id}</td><th>Unit</th><td>{unit}</td></tr>
+              <tr><th>Nama Pasien</th><td>{selectedIncident.patient}</td><th>Nomor MR</th><td>{selectedIncident.report.medical_record_number}</td></tr>
+              <tr><th>Kejadian</th><td>{selectedIncident.incident}</td><th>Grading Risiko</th><td>{selectedIncident.grade}</td></tr>
+              <tr><th>Tanggal Insiden</th><td>{formatPrintDate(selectedIncident.report.incident_date)}</td><th>Waktu</th><td>{selectedIncident.report.incident_time.slice(0, 5)}</td></tr>
+            </tbody>
+          </table>
+
+          <h2 className="print-section-title">TABULAR TIMELINE</h2>
+          <table className="investigation-print-table timeline-print-table">
+            <thead><tr><th>Waktu</th><th>Kejadian</th><th>Informasi Tambahan</th><th>Good Practice</th><th>Masalah (CMP/SDP)</th></tr></thead>
+            <tbody>{timelineEntries.map((entry, index) => (
+              <tr key={`print-timeline-${index}`}><td>{entry.time || "\u00a0"}</td><td>{entry.event || "\u00a0"}</td><td>{entry.additionalInformation || "\u00a0"}</td><td>{entry.goodPractice || "\u00a0"}</td><td>{entry.problem || "\u00a0"}</td></tr>
+            ))}</tbody>
+          </table>
+
+          <h2 className="print-section-title">Why? — Analisis Masalah</h2>
+          <table className="investigation-print-table analysis-print-table">
+            <tbody>
+              <tr><th>Masalah (CMP/SDP)</th><td>{problemCategory} {problem}</td></tr>
+              <tr><th>Penyebab langsung (Immediate / Proximate causa)</th><td>{immediateCause || "\u00a0"}</td></tr>
+              <tr><th>Penyebab yang melatarbelakangi / akar masalah</th><td>{rootCause || "\u00a0"}</td></tr>
+              <tr><th>Faktor kontributor — Komponen</th><td>{contributorComponent || "\u00a0"}</td></tr>
+              <tr><th>Faktor kontributor — Subkomponen</th><td>{contributorSubcomponent || "\u00a0"}</td></tr>
+            </tbody>
+          </table>
+
+          <h2 className="print-section-title">Rekomendasi</h2>
+          <table className="investigation-print-table">
+            <thead><tr><th>Jangka</th><th>Rekomendasi</th><th>Penanggung Jawab</th><th>Tanggal</th></tr></thead>
+            <tbody>{recommendations.map((entry, index) => (
+              <tr key={`print-recommendation-${entry.period}`}><td>{recommendationPeriods[index]?.label}</td><td>{entry.recommendation || "\u00a0"}</td><td>{entry.owner || "\u00a0"}</td><td>{formatPrintDate(entry.date) || "\u00a0"}</td></tr>
+            ))}</tbody>
+          </table>
+
+          <h2 className="print-section-title">Tindakan yang Dilakukan</h2>
+          <table className="investigation-print-table">
+            <thead><tr><th>Tindakan</th><th>Penanggung Jawab</th><th>Tanggal</th></tr></thead>
+            <tbody>{actions.map((entry, index) => (
+              <tr key={`print-action-${index}`}><td>{entry.action || "\u00a0"}</td><td>{entry.owner || "\u00a0"}</td><td>{formatPrintDate(entry.date) || "\u00a0"}</td></tr>
+            ))}</tbody>
+          </table>
+
+          <table className="investigation-print-table manager-print-table">
+            <tbody>
+              <tr><th>Manager / Kepala Bagian / Kepala Unit</th><td>{managerName || "\u00a0"}</td><th>Tanggal Mulai</th><td>{formatPrintDate(startDate) || "\u00a0"}</td></tr>
+              <tr><th>Tanda Tangan</th><td className="signature-cell">&nbsp;</td><th>Tanggal Selesai</th><td>{formatPrintDate(endDate) || "\u00a0"}</td></tr>
+            </tbody>
+          </table>
+
+          <h2 className="print-section-title">Manajemen Risiko</h2>
+          <table className="investigation-print-table">
+            <tbody>
+              <tr><th>Investigasi lengkap</th><td>{investigationComplete === "ya" ? "Ya" : investigationComplete === "tidak" ? "Tidak" : "\u00a0"}</td><th>Diperlukan investigasi lebih lanjut</th><td>{needsFurtherInvestigation === "ya" ? "Ya" : needsFurtherInvestigation === "tidak" ? "Tidak" : "\u00a0"}</td></tr>
+              <tr><th>Investigasi setelah grading ulang</th><td colSpan={3}>{revisedGrade || "\u00a0"}</td></tr>
+            </tbody>
+          </table>
+        </section>
+      )}
+    </div>
   );
 }
 
@@ -747,11 +2462,27 @@ function FormSection({ number, title, description, children }: { number: string;
   return <section className="form-section"><div className="form-section-heading"><span className="section-number">{number}</span><div><h2>{title}</h2><p>{description}</p></div></div>{children}</section>;
 }
 
-function IncidentTable({ incidents, onGrade, compact = false }: { incidents: Incident[]; onGrade: (incident: Incident) => void; compact?: boolean }) {
+function IncidentTable({
+  incidents,
+  onPrint,
+  onEdit,
+  onDelete,
+  deletingId,
+  compact = false,
+  manage = false,
+}: {
+  incidents: Incident[];
+  onPrint?: (incident: Incident) => void;
+  onEdit?: (incident: Incident) => void;
+  onDelete?: (incident: Incident) => void;
+  deletingId?: string | null;
+  compact?: boolean;
+  manage?: boolean;
+}) {
   return (
     <div className={`table-scroll ${compact ? "table-compact" : ""}`}>
       <table className="incident-table">
-        <thead><tr><th>ID laporan</th><th>Tanggal</th><th>Pasien / unit</th><th>Ringkasan insiden</th><th>Grading</th><th>Status</th>{!compact && <th />}</tr></thead>
+        <thead><tr><th>ID laporan</th><th>Tanggal</th><th>Pasien / unit</th><th>Ringkasan insiden</th><th>Grading</th><th>Status</th>{manage && <th>Aksi</th>}</tr></thead>
         <tbody>
           {incidents.map((incident) => (
             <tr key={incident.id}>
@@ -761,11 +2492,157 @@ function IncidentTable({ incidents, onGrade, compact = false }: { incidents: Inc
               <td className="incident-summary">{incident.incident}</td>
               <td><GradeBadge grade={incident.grade} /></td>
               <td><span className="status-text"><i className={`status-dot status-${incident.status === "Selesai" ? "green" : incident.status === "Dalam investigasi" ? "blue" : "amber"}`} />{incident.status}</span></td>
-              {!compact && <td><button className="table-action" onClick={() => onGrade(incident)}>Verifikasi</button></td>}
+              {manage && (
+                <td>
+                  <div className="report-actions">
+                    <button className="table-action" type="button" onClick={() => onPrint?.(incident)}>Cetak / PDF</button>
+                    {incident.canEdit ? (
+                      <>
+                        <button className="table-action" onClick={() => onEdit?.(incident)}>Edit</button>
+                        <button
+                          className="table-action table-action-danger"
+                          onClick={() => onDelete?.(incident)}
+                          disabled={deletingId === incident.databaseId || Boolean(deletingId)}
+                        >
+                          {deletingId === incident.databaseId ? "Menghapus..." : "Hapus"}
+                        </button>
+                      </>
+                    ) : <span className="locked-label">Sudah ditindaklanjuti</span>}
+                  </div>
+                </td>
+              )}
             </tr>
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+function IncidentEditDialog({
+  incident,
+  unit,
+  supabase,
+  submitting,
+  error,
+  onClose,
+  onSubmit,
+}: {
+  incident: Incident;
+  unit: string;
+  supabase: NonNullable<ReturnType<typeof createSupabaseBrowserClient>>;
+  submitting: boolean;
+  error: string;
+  onClose: () => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+}) {
+  const report = incident.report;
+  const attachmentName = incident.attachmentPath?.split("/").pop();
+  const [receiverSignatureUrl, setReceiverSignatureUrl] = useState<string | null>(null);
+  const [signatureLoadError, setSignatureLoadError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    setReceiverSignatureUrl(null);
+    setSignatureLoadError("");
+    if (!incident.receiverSignaturePath) return () => { active = false; };
+
+    void supabase.storage
+      .from("ikp-attachments")
+      .createSignedUrl(incident.receiverSignaturePath, 600)
+      .then(({ data, error: signedUrlError }) => {
+        if (!active) return;
+        if (signedUrlError) {
+          setSignatureLoadError(`Tanda tangan penerima gagal dimuat: ${signedUrlError.message}`);
+          return;
+        }
+        setReceiverSignatureUrl(data.signedUrl);
+      })
+      .catch((loadError: unknown) => {
+        if (active) {
+          setSignatureLoadError(
+            `Tanda tangan penerima gagal dimuat: ${loadError instanceof Error ? loadError.message : "kesalahan jaringan."}`,
+          );
+        }
+      });
+
+    return () => { active = false; };
+  }, [incident.receiverSignaturePath, supabase]);
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !submitting) onClose();
+    }}>
+      <section className="grade-modal report-edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-report-title">
+        <button className="icon-button modal-close" type="button" aria-label="Tutup" onClick={onClose} disabled={submitting}><Icon name="close" /></button>
+        <div className="modal-icon"><Icon name="report" size={22} /></div>
+        <h2 id="edit-report-title">Edit laporan</h2>
+        <p>Laporan yang belum diverifikasi dapat dikoreksi. Tanda tangan penerima tidak mengunci laporan.</p>
+        <form className="edit-report-form" onSubmit={onSubmit}>
+          <div className="modal-reference"><span>ID laporan</span><strong>{incident.id}</strong></div>
+          <FormSection number="01" title="Data pasien" description="Periksa dan koreksi data pasien terkait insiden.">
+            <div className="form-grid">
+              <Field label="Nama pasien"><input required name="patient_name" defaultValue={report.patient_name} /></Field>
+              <Field label="Nomor rekam medis"><input required name="medical_record_number" defaultValue={report.medical_record_number} /></Field>
+              <Field label="Ruangan / unit pelapor"><input value={unit} readOnly aria-readonly="true" /></Field>
+              <Field label="Umur pasien"><input required name="patient_age" defaultValue={report.patient_age} /></Field>
+              <Field label="Kelompok umur"><select required name="age_group" defaultValue={report.age_group}><option value="0–1 bulan">0–1 bulan</option><option value="&gt;1 bulan–1 tahun">&gt;1 bulan–1 tahun</option><option value="&gt;1–5 tahun">&gt;1–5 tahun</option><option value="&gt;5–15 tahun">&gt;5–15 tahun</option><option value="&gt;15–30 tahun">&gt;15–30 tahun</option><option value="&gt;30–65 tahun">&gt;30–65 tahun</option><option value="&gt;65 tahun">&gt;65 tahun</option></select></Field>
+              <Field label="Jenis kelamin"><select required name="gender" defaultValue={report.gender}><option>Laki-laki</option><option>Perempuan</option></select></Field>
+              <Field label="Penanggung biaya"><select required name="payer" defaultValue={report.payer}><option>BPJS</option><option>Pribadi</option><option>Asuransi swasta</option><option>Jamkesda</option><option>Perusahaan</option><option>Lainnya</option></select></Field>
+            </div>
+          </FormSection>
+          <FormSection number="02" title="Rincian kejadian" description="Koreksi waktu, kronologi, dan klasifikasi insiden.">
+            <div className="form-grid">
+              <Field label="Tanggal insiden"><input required name="incident_date" type="date" defaultValue={report.incident_date} /></Field>
+              <Field label="Waktu insiden"><input required name="incident_time" type="time" defaultValue={report.incident_time.slice(0, 5)} /></Field>
+              <Field label="Jenis insiden"><select required name="incident_type" defaultValue={report.incident_type}><option value="KPC">Kondisi Potensial Cedera (KPC)</option><option value="KNC">Kejadian Nyaris Cedera (KNC)</option><option value="KTC">Kejadian Tidak Cedera (KTC)</option><option value="KTD">Kejadian Tidak Diharapkan (KTD)</option><option value="Sentinel">Kejadian Sentinel</option></select></Field>
+              <Field label="Insiden menyangkut"><select required name="incident_concerns" defaultValue={report.incident_concerns}><option>Pasien rawat inap</option><option>Pasien rawat jalan</option><option>Pasien IGD</option><option>Lainnya</option></select></Field>
+              <Field label="Terkait pelayanan / pemeriksaan" className="field-full"><select required name="related_service" defaultValue={report.related_service}><option>Penyakit Dalam dan Subspesialisasinya</option><option>Anak dan Subspesialisasinya</option><option>Bedah dan Subspesialisasinya</option><option>Obstetri Gynekologi dan Subspesialisasinya</option><option>THT dan Subspesialisasinya</option><option>Mata dan Subspesialisasinya</option><option>Saraf dan Subspesialisasinya</option><option>Anastesi dan Subspesialisasinya</option><option>Kulit & Kelamin dan Subspesialisasinya</option><option>Jantung dan Subspesialisasinya</option><option>Paru dan Subspesialisasinya</option><option>Jiwa dan Subspesialisasinya</option><option>Urologi dan Subspesialisasinya</option><option>Orthopedi dan Subspesialisasinya</option><option>Lain-lain</option></select></Field>
+              <Field label="Insiden (ringkasan)" className="field-full"><input required name="incident_summary" defaultValue={report.incident_summary} /></Field>
+              <Field label="Kronologi kejadian" className="field-full"><textarea required name="chronology" rows={4} defaultValue={report.chronology} /></Field>
+              <Field label="Dampak terhadap pasien"><select required name="impact" defaultValue={report.impact}><option value="5">Kematian</option><option value="4">Cedera berat / irreversibel</option><option value="3">Cedera sedang / reversibel</option><option value="2">Cedera ringan</option><option value="1">Tidak ada cedera</option></select></Field>
+              <Field label="Probabilitas"><select required name="probability" defaultValue={report.probability}><option value="1">Sangat jarang (&gt;5 tahun/kali)</option><option value="2">Jarang (&gt;2–5 tahun/kali)</option><option value="3">Mungkin (1–2 tahun/kali)</option><option value="4">Sering (beberapa kali/tahun)</option><option value="5">Sangat sering (tiap minggu/bulan)</option></select></Field>
+              <Field label="Lokasi kejadian"><input required name="incident_location" defaultValue={report.incident_location} /></Field>
+              <Field label="Departemen terkait"><select required name="responsible_department" defaultValue={report.responsible_department}>{HOSPITAL_UNITS.map((hospitalUnit) => <option key={hospitalUnit}>{hospitalUnit}</option>)}</select></Field>
+              <Field label="Tindakan segera" className="field-full"><textarea required name="immediate_action" rows={3} defaultValue={report.immediate_action} /></Field>
+              <Field label="Dilakukan oleh"><select required name="action_taken_by" defaultValue={report.action_taken_by}><option>Tim</option><option>Dokter</option><option>Perawat</option><option>Bidan</option><option>Petugas lainnya</option></select></Field>
+              <Field label="Pernah terjadi sebelumnya?"><select required name="happened_before" defaultValue={report.happened_before ? "Ya" : "Tidak"}><option>Ya</option><option>Tidak</option></select></Field>
+              <Field label="Tindakan pencegahan sebelumnya"><input name="previous_prevention" defaultValue={report.previous_prevention} /></Field>
+              <Field label="Tanggal melapor"><input required name="reported_at" type="date" defaultValue={report.reported_at.slice(0, 10)} /></Field>
+            </div>
+          </FormSection>
+          <FormSection number="03" title="Identitas pelapor & lampiran" description="Identitas unit dan file laporan.">
+            <div className="form-grid">
+              <Field label="Nama pelapor"><input required name="reporter_name" defaultValue={report.reporter_name} /></Field>
+              <Field label="Orang pertama yang melapor"><select required name="first_reporter" defaultValue={report.first_reporter}><option>Karyawan (dokter / perawat / lainnya)</option><option>Pasien</option><option>Keluarga / pendamping</option><option>Pengunjung</option><option>Lainnya</option></select></Field>
+              <Field label="Lampiran saat ini" className="field-full">
+                <span className="field-hint">{attachmentName ? `Tersimpan: ${attachmentName}. File lama akan dipertahankan jika tidak memilih pengganti.` : "Belum ada lampiran."}</span>
+                <input name="attachment" type="file" accept="image/jpeg,image/png,application/pdf" />
+                <span className="field-hint">Pengganti opsional: JPG, PNG, atau PDF; maksimal 10 MB.</span>
+              </Field>
+            </div>
+          </FormSection>
+          <FormSection number="04" title="Penerima laporan" description="Nama bebas untuk Karu atau koordinator. Isi paraf jika laporan sudah diterima.">
+            <div className="form-grid">
+              <Field label="Nama penerima laporan"><input name="receiver_name" defaultValue={incident.receiverName ?? ""} placeholder="Nama Karu / koordinator" /></Field>
+              <Field label="Tanggal diterima"><input name="received_at" type="date" defaultValue={incident.receivedAt ?? ""} /></Field>
+              <Field label="Tanda tangan / paraf penerima" className="field-full">
+                <SignaturePad
+                  name="receiver_signature_data"
+                  helperText="Jika nama atau paraf diubah, gambarkan ulang tanda tangan penerima."
+                  existingSignatureUrl={receiverSignatureUrl}
+                />
+                {signatureLoadError && <span className="field-hint" role="alert">{signatureLoadError}</span>}
+              </Field>
+            </div>
+          </FormSection>
+          {error && <p className="auth-error form-error" role="alert">{error}</p>}
+          <div className="modal-actions">
+            <button className="button button-secondary" type="button" onClick={onClose} disabled={submitting}>Batal</button>
+            <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? "Menyimpan..." : "Simpan perubahan"}</button>
+          </div>
+        </form>
+      </section>
     </div>
   );
 }
@@ -792,6 +2669,63 @@ function reportStatusLabel(status: string): string {
     rejected: "Ditolak",
   };
   return labels[status] ?? status;
+}
+
+function mapIncidentRecord(row: IncidentReportRecord): Incident {
+  const canEdit =
+    row.status === "submitted" &&
+    !row.final_grade &&
+    !row.verified_by &&
+    !row.verified_at;
+  const report: EditableReport = {
+    reported_at: row.reported_at,
+    patient_name: row.patient_name,
+    medical_record_number: row.medical_record_number,
+    patient_age: row.patient_age,
+    age_group: row.age_group,
+    gender: row.gender,
+    payer: row.payer,
+    incident_date: row.incident_date,
+    incident_time: row.incident_time,
+    incident_summary: row.incident_summary,
+    chronology: row.chronology,
+    incident_type: row.incident_type,
+    related_service: row.related_service,
+    impact: row.impact,
+    probability: row.probability,
+    first_reporter: row.first_reporter,
+    incident_concerns: row.incident_concerns,
+    incident_location: row.incident_location,
+    responsible_department: row.responsible_department,
+    immediate_action: row.immediate_action,
+    action_taken_by: row.action_taken_by,
+    happened_before: row.happened_before,
+    previous_prevention: row.previous_prevention ?? "",
+    reporter_name: row.reporter_name,
+  };
+
+  return {
+    databaseId: row.id,
+    id: row.report_code,
+    date: new Date(row.reported_at).toLocaleDateString("id-ID", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    }),
+    reportedAt: row.reported_at,
+    patient: row.patient_name,
+    room: row.room,
+    incident: row.incident_summary,
+    grade: row.final_grade ?? row.initial_grade ?? "BIRU",
+    status: reportStatusLabel(row.status),
+    canEdit,
+    attachmentPath: row.attachment_path,
+    reporterSignaturePath: row.reporter_signature_path,
+    receiverName: row.receiver_name,
+    receiverSignaturePath: row.receiver_signature_path,
+    receivedAt: row.received_at,
+    report,
+  };
 }
 
 function percentage(value: number, total: number): string {

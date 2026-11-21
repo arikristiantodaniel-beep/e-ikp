@@ -94,4 +94,4 @@ for (const unit of units) {
 }
 
 console.log(`Berhasil menyiapkan ${units.length} akun Pelapor uji coba.`);
-console.log("Password tidak ditampilkan. Akun memakai nama unit sebagai username.");
+console.log("Password tidak ditampilkan. Username memakai nama unit.");
