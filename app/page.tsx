@@ -6,8 +6,9 @@ import type { FormEvent, ReactNode } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { HOSPITAL_UNITS, getUnitLoginEmail } from "@/lib/units";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
+import PmkpWorkspace from "./PmkpWorkspace";
 
-type PageKey = "home" | "report" | "investigation" | "quality";
+type PageKey = "home" | "report" | "investigation" | "quality" | "pmkp";
 type Grade = "BIRU" | "HIJAU" | "KUNING" | "MERAH";
 
 type Incident = {
@@ -103,6 +104,7 @@ const pageTitles: Record<PageKey, string> = {
   report: "Buat Laporan IKP",
   investigation: "Investigasi",
   quality: "Laporan Saya",
+  pmkp: "Ruang PMKP",
 };
 
 function Icon({
@@ -440,6 +442,8 @@ export default function Portal() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [selectedUnit, setSelectedUnit] = useState("");
+  const [loginMode, setLoginMode] = useState<"unit" | "pmkp">("unit");
+  const [pmkpEmail, setPmkpEmail] = useState("");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
@@ -510,7 +514,10 @@ export default function Portal() {
           setReportsLoading(false);
           return;
         }
-        if (userProfile.role !== "pelapor" || !HOSPITAL_UNITS.includes(userProfile.unit)) {
+        if (
+          userProfile.role !== "pmkp" &&
+          (userProfile.role !== "pelapor" || !HOSPITAL_UNITS.includes(userProfile.unit))
+        ) {
           setAuthError("Akun Pelapor untuk unit ini tidak terdaftar.");
           setReportsLoading(false);
           await supabase.auth.signOut();
@@ -518,6 +525,14 @@ export default function Portal() {
         }
 
         setProfile(userProfile as UserProfile);
+        if (userProfile.role === "pmkp") {
+          setPage("pmkp");
+          setIncidents([]);
+          setReportsLoading(false);
+          return;
+        }
+
+        setPage("home");
         const { data: rows, error: reportsError } = await supabase
           .from("incident_reports")
           .select("*")
@@ -687,12 +702,12 @@ export default function Portal() {
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase || !selectedUnit) return;
+    if (!supabase || (loginMode === "unit" && !selectedUnit) || (loginMode === "pmkp" && !pmkpEmail.trim())) return;
 
     setAuthBusy(true);
     setAuthError("");
     const { error } = await supabase.auth.signInWithPassword({
-      email: getUnitLoginEmail(selectedUnit),
+      email: loginMode === "pmkp" ? pmkpEmail.trim() : getUnitLoginEmail(selectedUnit),
       password,
     });
     setAuthBusy(false);
@@ -1062,12 +1077,14 @@ export default function Portal() {
     }
   }
 
-  const navItems: { key: PageKey; label: string; icon: string }[] = [
-    { key: "home", label: "Beranda", icon: "home" },
-    { key: "report", label: "Buat Laporan", icon: "report" },
-    { key: "quality", label: "Laporan Saya", icon: "chart" },
-    { key: "investigation", label: "Investigasi sederhana", icon: "investigation" },
-  ];
+  const navItems: { key: PageKey; label: string; icon: string }[] = profile?.role === "pmkp"
+    ? [{ key: "pmkp", label: "Arsip & Tindak Lanjut", icon: "investigation" }]
+    : [
+        { key: "home", label: "Beranda", icon: "home" },
+        { key: "report", label: "Buat Laporan", icon: "report" },
+        { key: "quality", label: "Laporan Saya", icon: "chart" },
+        { key: "investigation", label: "Investigasi sederhana", icon: "investigation" },
+      ];
   const gradeCounts: Record<Grade, number> = {
     BIRU: incidents.filter((incident) => incident.grade === "BIRU").length,
     HIJAU: incidents.filter((incident) => incident.grade === "HIJAU").length,
@@ -1088,24 +1105,35 @@ export default function Portal() {
 
   if (!session) {
     return (
-      <AuthScreen title="Masuk ke E-IKP" message="Pilih unit kerja. Akun unit digunakan bersama oleh petugas yang berwenang.">
+      <AuthScreen title="Masuk ke E-IKP" message={loginMode === "pmkp" ? "Akses PMKP menggunakan akun individual yang terdaftar dengan peran PMKP." : "Pilih unit kerja. Akun unit digunakan bersama oleh petugas yang berwenang."}>
         <form className="login-form" onSubmit={handleLogin}>
-          <label className="field">
-            <span className="field-label">Username / unit</span>
-            <select required value={selectedUnit} onChange={(event) => setSelectedUnit(event.target.value)}>
-              <option value="" disabled>Pilih unit kerja</option>
-              {HOSPITAL_UNITS.map((unit) => <option key={unit} value={unit}>{unit}</option>)}
-            </select>
-          </label>
+          <div className="login-mode-switch" role="group" aria-label="Jenis akun">
+            <button type="button" className={loginMode === "unit" ? "login-mode-active" : ""} onClick={() => setLoginMode("unit")}>Akun unit</button>
+            <button type="button" className={loginMode === "pmkp" ? "login-mode-active" : ""} onClick={() => setLoginMode("pmkp")}>Akun PMKP</button>
+          </div>
+          {loginMode === "unit" ? (
+            <label className="field">
+              <span className="field-label">Username / unit</span>
+              <select required value={selectedUnit} onChange={(event) => setSelectedUnit(event.target.value)}>
+                <option value="" disabled>Pilih unit kerja</option>
+                {HOSPITAL_UNITS.map((unit) => <option key={unit} value={unit}>{unit}</option>)}
+              </select>
+            </label>
+          ) : (
+            <label className="field">
+              <span className="field-label">Email akun PMKP</span>
+              <input required type="email" autoComplete="username" value={pmkpEmail} onChange={(event) => setPmkpEmail(event.target.value)} />
+            </label>
+          )}
           <label className="field">
             <span className="field-label">Password</span>
             <input required type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
           </label>
           {authError && <p className="auth-error" role="alert">{authError}</p>}
-          <button className="button button-primary login-submit" disabled={authBusy || !selectedUnit}>
+          <button className="button button-primary login-submit" disabled={authBusy || (loginMode === "unit" ? !selectedUnit : !pmkpEmail.trim())}>
             {authBusy ? "Memeriksa akun..." : "Masuk"}
           </button>
-          <p className="login-safety">Pengguna akun unit dapat mengisi investigasi Biru/Hijau. Nama Kepala Ruang/Instalasi dicatat pada formulir; akun bersama tidak membedakan pengguna secara otomatis.</p>
+          <p className="login-safety">{loginMode === "pmkp" ? "Akun harus sudah dibuat di Supabase Auth dan memiliki profil dengan peran PMKP. Akun PMKP bersifat individual." : "Pengguna akun unit dapat mengisi investigasi Biru/Hijau. Nama Kepala Ruang/Instalasi dicatat pada formulir; akun bersama tidak membedakan pengguna secara otomatis."}</p>
         </form>
       </AuthScreen>
     );
@@ -1175,8 +1203,8 @@ export default function Portal() {
               <Icon name="bell" /><span />
             </button>
             <div className="user-profile">
-              <div className="avatar">{profile.unit.slice(0, 2)}</div>
-              <div className="user-copy"><strong>{profile.unit}</strong><span>Akun unit</span></div>
+              <div className="avatar">{profile.role === "pmkp" ? "PM" : profile.unit.slice(0, 2)}</div>
+              <div className="user-copy"><strong>{profile.role === "pmkp" ? "PMKP" : profile.unit}</strong><span>{profile.role === "pmkp" ? "Akses lintas unit · baca saja" : "Akun unit"}</span></div>
               <button className="button button-secondary logout-button" onClick={() => void handleLogout()}>Keluar</button>
             </div>
           </div>
@@ -1185,6 +1213,10 @@ export default function Portal() {
         {notification && <div className="toast" role="status">{notification}<button aria-label="Tutup notifikasi" onClick={() => setNotification("")}><Icon name="close" size={16} /></button></div>}
 
         <div className="page-content">
+          {page === "pmkp" && profile.role === "pmkp" && supabase && (
+            <PmkpWorkspace supabase={supabase} />
+          )}
+
           {page === "home" && (
             <div className="page-stack">
               <div className="welcome-row">
