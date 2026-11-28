@@ -1,0 +1,109 @@
+create or replace function public.incident_report_frequency(p_incident_summary text)
+returns table (
+  unit_count integer,
+  hospital_count integer,
+  suggested_probability integer,
+  lookback_years integer
+)
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  caller_unit text;
+  normalized_query text;
+  matched_unit_count integer;
+  matched_hospital_count integer;
+begin
+  if auth.uid() is null then
+    raise insufficient_privilege using message = 'Akun harus masuk untuk mencari riwayat insiden.';
+  end if;
+
+  select profile.unit
+  into caller_unit
+  from public.user_profiles as profile
+  where profile.id = auth.uid()
+    and profile.role = 'pelapor';
+
+  if caller_unit is null then
+    raise insufficient_privilege using message = 'Fitur ini hanya tersedia untuk akun unit.';
+  end if;
+
+  normalized_query := btrim(
+    regexp_replace(lower(coalesce(p_incident_summary, '')), '[^[:alnum:]]+', ' ', 'g')
+  );
+
+  if char_length(normalized_query) < 3 or char_length(normalized_query) > 240 then
+    raise invalid_parameter_value using message = 'Ringkasan insiden harus terdiri dari 3 sampai 240 karakter.';
+  end if;
+
+  with matching_reports as (
+    select
+      report.room,
+      btrim(
+        regexp_replace(lower(coalesce(report.incident_summary, '')), '[^[:alnum:]]+', ' ', 'g')
+      ) as normalized_summary
+    from public.incident_reports as report
+    where report.status <> 'rejected'
+      and report.incident_date >= (current_date - interval '10 years')::date
+      and report.incident_date <= current_date
+
+    union all
+
+    select
+      archive.owner_unit as room,
+      btrim(
+        regexp_replace(
+          lower(coalesce(archive.source_data ->> 'Insiden', '')),
+          '[^[:alnum:]]+',
+          ' ',
+          'g'
+        )
+      ) as normalized_summary
+    from public.historical_ikp_reports as archive
+    where archive.normalized_status is distinct from 'rejected'
+      and nullif(btrim(archive.source_incident_date), '') is not null
+      and to_date(
+        btrim(archive.source_incident_date),
+        'DD/MM/YYYY'
+      ) between (current_date - interval '10 years')::date and current_date
+      and (
+        archive.source_report_code is null
+        or not exists (
+          select 1
+          from public.incident_reports as current_report
+          where current_report.report_code = archive.source_report_code
+        )
+      )
+  )
+  select
+    count(*) filter (where report.room = caller_unit)::integer,
+    count(*)::integer
+  into matched_unit_count, matched_hospital_count
+  from matching_reports as report
+  where position(normalized_query in report.normalized_summary) > 0;
+
+  return query
+  select
+    matched_unit_count,
+    matched_hospital_count,
+    case
+      when matched_hospital_count = 0 then null
+      when matched_hospital_count = 1 then 1
+      when matched_hospital_count <= 4 then 2
+      when matched_hospital_count <= 10 then 3
+      when matched_hospital_count < 120 then 4
+      else 5
+    end,
+    10;
+end;
+$$;
+
+revoke all on function public.incident_report_frequency(text) from public, anon;
+grant execute on function public.incident_report_frequency(text) to authenticated;
+
+comment on function public.incident_report_frequency(text) is
+  'Returns only aggregated matching-report counts and a preliminary probability suggestion for authorized unit reporters. Matches structured reports and historical archive Insiden entries from the last 10 years; archive dates are parsed as DD/MM/YYYY. No patient details are returned.';
+
+notify pgrst, 'reload schema';

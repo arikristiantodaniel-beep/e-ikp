@@ -99,12 +99,27 @@ type HistoricalArchiveSummary = {
   sourceGradeCounts: HistoricalSummaryEntry[];
 };
 
+type IncidentFrequency = {
+  unit_count: number;
+  hospital_count: number;
+  suggested_probability: number | null;
+  lookback_years: number;
+};
+
 const pageTitles: Record<PageKey, string> = {
   home: "Beranda",
   report: "Buat Laporan IKP",
   investigation: "Investigasi",
   quality: "Laporan Saya",
   pmkp: "Ruang PMKP",
+};
+
+const ikpProbabilityLabels: Record<number, string> = {
+  1: "Sangat jarang",
+  2: "Jarang",
+  3: "Mungkin",
+  4: "Sering",
+  5: "Sangat sering",
 };
 
 function Icon({
@@ -155,7 +170,10 @@ function GradeBadge({ grade }: { grade: Grade }) {
     MERAH: "Ekstrem",
   };
   return (
-    <span className={`grade-badge grade-${grade.toLowerCase()}`}>
+    <span
+      className={`grade-badge grade-${grade.toLowerCase()}`}
+      aria-label={`Grading ${grade}: risiko ${labels[grade].toLowerCase()}`}
+    >
       <span className="grade-dot" />
       {grade}
       <span className="grade-level">{labels[grade]}</span>
@@ -294,6 +312,7 @@ function SignaturePad({
         onPointerMove={continueDrawing}
         onPointerUp={finishDrawing}
         onPointerCancel={finishDrawing}
+        onLostPointerCapture={finishDrawing}
       />
       <input ref={inputRef} type="hidden" name={name} />
       <div className="signature-pad-footer">
@@ -425,6 +444,34 @@ function HistoricalSummaryBreakdown({
   );
 }
 
+function parseIncidentFrequency(value: unknown): IncidentFrequency | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const row: unknown = value[0];
+  if (typeof row !== "object" || row === null || Array.isArray(row)) return null;
+  const result = row as Record<string, unknown>;
+  if (
+    typeof result.unit_count !== "number" ||
+    !Number.isInteger(result.unit_count) ||
+    typeof result.hospital_count !== "number" ||
+    !Number.isInteger(result.hospital_count) ||
+    (result.suggested_probability !== null &&
+      (typeof result.suggested_probability !== "number" ||
+        !Number.isInteger(result.suggested_probability) ||
+        result.suggested_probability < 1 ||
+        result.suggested_probability > 5)) ||
+    result.lookback_years !== 10
+  ) {
+    return null;
+  }
+
+  return {
+    unit_count: result.unit_count,
+    hospital_count: result.hospital_count,
+    suggested_probability: result.suggested_probability,
+    lookback_years: result.lookback_years,
+  };
+}
+
 export default function Portal() {
   const [page, setPage] = useState<PageKey>("home");
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -435,6 +482,11 @@ export default function Portal() {
   const [reportGrade, setReportGrade] = useState<Grade | null>(null);
   const [reportImpact, setReportImpact] = useState("");
   const [reportProbability, setReportProbability] = useState("");
+  const [reportProbabilityManuallySelected, setReportProbabilityManuallySelected] = useState(false);
+  const [reportIncidentSummary, setReportIncidentSummary] = useState("");
+  const [reportFrequency, setReportFrequency] = useState<IncidentFrequency | null>(null);
+  const [reportFrequencyLoading, setReportFrequencyLoading] = useState(false);
+  const [reportFrequencyError, setReportFrequencyError] = useState("");
   const [fileName, setFileName] = useState("");
   const [printingIncident, setPrintingIncident] = useState<PrintingIncident | null>(null);
   const [supabase, setSupabase] = useState<ReturnType<typeof createSupabaseBrowserClient> | null>(null);
@@ -454,7 +506,6 @@ export default function Portal() {
   const [reportSubmitting, setReportSubmitting] = useState(false);
   const [editingIncident, setEditingIncident] = useState<Incident | null>(null);
   const [editSubmitting, setEditSubmitting] = useState(false);
-  const [reportActionId, setReportActionId] = useState<string | null>(null);
   const [reportActionError, setReportActionError] = useState("");
   const [configurationError, setConfigurationError] = useState("");
 
@@ -615,6 +666,68 @@ export default function Portal() {
   }, [profile?.role, profile?.unit, session?.access_token]);
 
   useEffect(() => {
+    let active = true;
+    const summary = reportIncidentSummary.trim();
+
+    setReportFrequency(null);
+    setReportFrequencyError("");
+    setReportFrequencyLoading(false);
+
+    if (!supabase || profile?.role !== "pelapor" || summary.length < 3) return;
+
+    const timeout = window.setTimeout(() => {
+      setReportFrequencyLoading(true);
+      void (async () => {
+        try {
+          const { data, error } = await supabase.rpc(
+            "incident_report_frequency",
+            { p_incident_summary: summary },
+          );
+          if (!active) return;
+          if (error) {
+            setReportFrequencyError(
+              `Riwayat insiden gagal dimuat: ${error.message}. Pilih probabilitas secara manual.`,
+            );
+            return;
+          }
+
+          const frequency = parseIncidentFrequency(data);
+          if (!frequency) {
+            setReportFrequencyError(
+              "Format ringkasan riwayat insiden tidak valid. Pilih probabilitas secara manual.",
+            );
+            return;
+          }
+          setReportFrequency(frequency);
+        } catch (error: unknown) {
+          if (active) {
+            setReportFrequencyError(
+              `Riwayat insiden gagal dimuat: ${error instanceof Error ? error.message : "kesalahan tidak diketahui"}. Pilih probabilitas secara manual.`,
+            );
+          }
+        } finally {
+          if (active) setReportFrequencyLoading(false);
+        }
+      })();
+    }, 450);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+    };
+  }, [profile?.role, reportIncidentSummary, supabase]);
+
+  useEffect(() => {
+    if (reportProbabilityManuallySelected) return;
+    const suggestedProbability = reportFrequency?.suggested_probability;
+    const probability = suggestedProbability ? String(suggestedProbability) : "";
+    setReportProbability(probability);
+    setReportGrade(
+      reportImpact && probability ? calculateGrade(reportImpact, probability) : null,
+    );
+  }, [reportFrequency, reportImpact, reportProbabilityManuallySelected]);
+
+  useEffect(() => {
     const clearPrintedReport = () => setPrintingIncident(null);
     window.addEventListener("afterprint", clearPrintedReport);
     return () => window.removeEventListener("afterprint", clearPrintedReport);
@@ -751,6 +864,12 @@ export default function Portal() {
     }
 
     const form = event.currentTarget;
+    try {
+      syncSignatureInputFromCanvas(form, "reporter_signature_data");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Tanda tangan tidak dapat dibaca.");
+      return;
+    }
     const formData = new FormData(form);
     const impact = String(formData.get("impact") ?? "");
     const probability = String(formData.get("probability") ?? "");
@@ -866,6 +985,10 @@ export default function Portal() {
     setReportGrade(null);
     setReportImpact("");
     setReportProbability("");
+    setReportProbabilityManuallySelected(false);
+    setReportIncidentSummary("");
+    setReportFrequency(null);
+    setReportFrequencyError("");
     setFileName("");
     await refreshReports();
     setReportSubmitting(false);
@@ -877,7 +1000,14 @@ export default function Portal() {
     event.preventDefault();
     if (!supabase || !session?.user.id || !profile || !editingIncident) return;
 
-    const formData = new FormData(event.currentTarget);
+    const form = event.currentTarget;
+    try {
+      syncSignatureInputFromCanvas(form, "receiver_signature_data");
+    } catch (error) {
+      setReportActionError(error instanceof Error ? error.message : "Tanda tangan penerima tidak dapat dibaca.");
+      return;
+    }
+    const formData = new FormData(form);
     const file = formData.get("attachment");
     if (file instanceof File && file.size > 10 * 1024 * 1024) {
       setReportActionError("Ukuran lampiran melebihi batas 10 MB.");
@@ -1030,53 +1160,6 @@ export default function Portal() {
     showNotice("Laporan berhasil diperbarui.");
   }
 
-  async function handleDeleteIncident(incident: Incident) {
-    if (!supabase || !incident.canEdit || reportActionId) return;
-    const confirmed = window.confirm(
-      `Hapus laporan ${incident.id}? Penghapusan permanen dan tidak dapat dibatalkan.`,
-    );
-    if (!confirmed) return;
-
-    setReportActionId(incident.databaseId);
-    setReportActionError("");
-    const { data: deletedReport, error } = await supabase
-      .from("incident_reports")
-      .delete()
-      .eq("id", incident.databaseId)
-      .select("id")
-      .maybeSingle();
-
-    if (error || !deletedReport) {
-      setReportActionError(
-        `Laporan gagal dihapus: ${error?.message ?? "Laporan mungkin sudah diterima atau diverifikasi."}`,
-      );
-      setReportActionId(null);
-      return;
-    }
-
-    const reportFilePaths = [
-      incident.attachmentPath,
-      incident.reporterSignaturePath,
-      incident.receiverSignaturePath,
-    ].filter((path): path is string => Boolean(path));
-    let fileCleanupFailed = false;
-    if (reportFilePaths.length) {
-      const { error: cleanupError } = await supabase.storage
-        .from("ikp-attachments")
-        .remove(reportFilePaths);
-      if (cleanupError) {
-        fileCleanupFailed = true;
-        setReportActionError(`Laporan sudah dihapus, tetapi lampiran/tanda tangannya gagal dihapus: ${cleanupError.message}`);
-      }
-    }
-
-    await refreshReports();
-    setReportActionId(null);
-    if (!fileCleanupFailed) {
-      showNotice("Laporan berhasil dihapus.");
-    }
-  }
-
   const navItems: { key: PageKey; label: string; icon: string }[] = profile?.role === "pmkp"
     ? [{ key: "pmkp", label: "Arsip & Tindak Lanjut", icon: "investigation" }]
     : [
@@ -1204,7 +1287,7 @@ export default function Portal() {
             </button>
             <div className="user-profile">
               <div className="avatar">{profile.role === "pmkp" ? "PM" : profile.unit.slice(0, 2)}</div>
-              <div className="user-copy"><strong>{profile.role === "pmkp" ? "PMKP" : profile.unit}</strong><span>{profile.role === "pmkp" ? "Akses lintas unit · baca saja" : "Akun unit"}</span></div>
+              <div className="user-copy"><strong>{profile.role === "pmkp" ? "PMKP" : profile.unit}</strong><span>{profile.role === "pmkp" ? "Akses lintas unit · kelola laporan" : "Akun unit"}</span></div>
               <button className="button button-secondary logout-button" onClick={() => void handleLogout()}>Keluar</button>
             </div>
           </div>
@@ -1354,16 +1437,38 @@ export default function Portal() {
                     <Field label="Jenis insiden"><select required name="incident_type" defaultValue=""><option value="" disabled>Pilih jenis insiden</option><option value="KPC">Kondisi Potensial Cedera (KPC)</option><option value="KNC">Kejadian Nyaris Cedera (KNC)</option><option value="KTC">Kejadian Tidak Cedera (KTC)</option><option value="KTD">Kejadian Tidak Diharapkan (KTD)</option><option value="Sentinel">Kejadian Sentinel</option></select></Field>
                     <Field label="Insiden menyangkut"><select required name="incident_concerns" defaultValue=""><option value="" disabled>Pilih jenis pelayanan</option><option>Pasien rawat inap</option><option>Pasien rawat jalan</option><option>Pasien IGD</option><option>Lainnya</option></select></Field>
                     <Field label="Terkait pelayanan / pemeriksaan" className="field-full"><select required name="related_service" defaultValue=""><option value="" disabled>Pilih pelayanan</option><option>Penyakit Dalam dan Subspesialisasinya</option><option>Anak dan Subspesialisasinya</option><option>Bedah dan Subspesialisasinya</option><option>Obstetri Gynekologi dan Subspesialisasinya</option><option>THT dan Subspesialisasinya</option><option>Mata dan Subspesialisasinya</option><option>Saraf dan Subspesialisasinya</option><option>Anastesi dan Subspesialisasinya</option><option>Kulit & Kelamin dan Subspesialisasinya</option><option>Jantung dan Subspesialisasinya</option><option>Paru dan Subspesialisasinya</option><option>Jiwa dan Subspesialisasinya</option><option>Urologi dan Subspesialisasinya</option><option>Orthopedi dan Subspesialisasinya</option><option>Lain-lain</option></select></Field>
-                    <Field label="Insiden (ringkasan)" className="field-full"><input required name="incident_summary" type="text" placeholder="Contoh: keterlambatan pemberian obat" /></Field>
+                    <Field label="Insiden (ringkasan)" className="field-full"><input required name="incident_summary" type="text" maxLength={240} placeholder="Contoh: pasien jatuh dari tempat tidur" value={reportIncidentSummary} onChange={(event) => {
+                      setReportIncidentSummary(event.target.value);
+                      setReportFrequency(null);
+                      setReportFrequencyError("");
+                      setReportProbability("");
+                      setReportProbabilityManuallySelected(false);
+                      setReportGrade(null);
+                    }} /></Field>
+                    {reportFrequencyLoading && <p className="incident-frequency-message field-full" role="status">Mencari laporan serupa di database...</p>}
+                    {reportFrequencyError && <p className="incident-frequency-error field-full" role="alert">{reportFrequencyError}</p>}
+                    {reportFrequency && <div className="incident-frequency-summary field-full" aria-live="polite">
+                      <strong>Riwayat laporan serupa · {reportFrequency.lookback_years} tahun terakhir</strong>
+                      <p>{reportFrequency.hospital_count} laporan di seluruh rumah sakit, termasuk {reportFrequency.unit_count} di unit {profile.unit}.</p>
+                      {reportFrequency.suggested_probability ? (
+                        <p>
+                          Saran probabilitas otomatis: <b>{reportFrequency.suggested_probability}</b> — {ikpProbabilityLabels[reportFrequency.suggested_probability]}. Saran ini mengisi probabilitas awal dan dapat diubah setelah penilaian petugas.
+                        </p>
+                      ) : (
+                        <p>Tidak ditemukan ringkasan yang cocok. Data kosong tidak dianggap sebagai bukti bahwa insiden belum pernah terjadi; tentukan probabilitas secara manual.</p>
+                      )}
+                      <small>Pemetaan hitungan 10 tahun: 1 laporan = probabilitas 1; 2–4 = 2; 5–10 = 3; 11–119 = 4; 120 atau lebih = 5. Nol temuan tidak menghasilkan saran. Pencocokan kata/frasa termasuk kolom Insiden dari arsip Excel; hitungan laporan bukan kepastian seluruh kejadian.</small>
+                    </div>}
                     <Field label="Kronologi kejadian" className="field-full"><textarea required name="chronology" rows={4} placeholder="Tuliskan urutan kejadian secara faktual dan jelas..." /></Field>
                     <Field label="Dampak terhadap pasien"><select required name="impact" defaultValue="" onChange={(event) => {
                       const impact = event.target.value;
                       setReportImpact(impact);
                       if (reportProbability) setReportGrade(calculateGrade(impact, reportProbability));
                     }}><option value="" disabled>Pilih dampak</option><option value="5">Kematian</option><option value="4">Cedera berat / irreversibel</option><option value="3">Cedera sedang / reversibel</option><option value="2">Cedera ringan</option><option value="1">Tidak ada cedera</option></select></Field>
-                    <Field label="Probabilitas"><select required name="probability" defaultValue="" onChange={(event) => {
+                    <Field label="Probabilitas"><select required name="probability" value={reportProbability} onChange={(event) => {
                       const probability = event.target.value;
                       setReportProbability(probability);
+                      setReportProbabilityManuallySelected(true);
                       if (reportImpact) setReportGrade(calculateGrade(reportImpact, probability));
                     }}><option value="" disabled>Pilih kemungkinan terjadi</option><option value="1">Sangat jarang (&gt;5 tahun/kali)</option><option value="2">Jarang (&gt;2–5 tahun/kali)</option><option value="3">Mungkin (1–2 tahun/kali)</option><option value="4">Sering (beberapa kali/tahun)</option><option value="5">Sangat sering (tiap minggu/bulan)</option></select></Field>
                     <Field label="Lokasi kejadian"><input required name="incident_location" type="text" placeholder="Contoh: Ruang Melati" /></Field>
@@ -1431,7 +1536,7 @@ export default function Portal() {
               <section className="panel data-panel">
                 <div className="panel-heading"><div><h3>Daftar laporan insiden</h3><p>Data aktual dari Supabase, dibatasi oleh Row Level Security</p></div><span className="data-count">{filteredIncidents.length} laporan</span></div>
                 {reportActionError && !editingIncident && <p className="auth-error form-error" role="alert">{reportActionError}</p>}
-                {reportsLoading ? <div className="empty-state">Memuat laporan dari Supabase...</div> : filteredIncidents.length === 0 ? <div className="empty-state">Belum ada laporan yang cocok.</div> : <IncidentTable incidents={filteredIncidents} onPrint={handleReportPrint} onEdit={(incident) => { setReportActionError(""); setEditingIncident(incident); }} onDelete={(incident) => void handleDeleteIncident(incident)} deletingId={reportActionId} compact manage />}
+                {reportsLoading ? <div className="empty-state">Memuat laporan dari Supabase...</div> : filteredIncidents.length === 0 ? <div className="empty-state">Belum ada laporan yang cocok.</div> : <IncidentTable incidents={filteredIncidents} onPrint={handleReportPrint} onEdit={(incident) => { setReportActionError(""); setEditingIncident(incident); }} compact manage />}
                 <div className="table-footnote"><span><i /> Unit: {profile.unit}</span><span>Akses akun Pelapor</span></div>
               </section>
             </div>
@@ -1659,6 +1764,27 @@ function getJakartaDate(): string {
   }).formatToParts(new Date());
   const parts = Object.fromEntries(dateParts.map(({ type, value }) => [type, value]));
   return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function syncSignatureInputFromCanvas(form: HTMLFormElement, inputName: string) {
+  const input = form.elements.namedItem(inputName);
+  const canvas = form.querySelector<HTMLCanvasElement>("canvas.signature-canvas");
+  if (!(input instanceof HTMLInputElement) || !canvas) {
+    throw new Error("Area tanda tangan tidak ditemukan.");
+  }
+
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Area tanda tangan tidak dapat dibaca.");
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+  let hasSignature = false;
+  for (let alphaIndex = 3; alphaIndex < pixels.length; alphaIndex += 4) {
+    if (pixels[alphaIndex] !== 0) {
+      hasSignature = true;
+      break;
+    }
+  }
+
+  input.value = hasSignature ? canvas.toDataURL("image/png") : "";
 }
 
 function signatureDataUrlToBlob(dataUrl: string): Blob {
@@ -2498,16 +2624,12 @@ function IncidentTable({
   incidents,
   onPrint,
   onEdit,
-  onDelete,
-  deletingId,
   compact = false,
   manage = false,
 }: {
   incidents: Incident[];
   onPrint?: (incident: Incident) => void;
   onEdit?: (incident: Incident) => void;
-  onDelete?: (incident: Incident) => void;
-  deletingId?: string | null;
   compact?: boolean;
   manage?: boolean;
 }) {
@@ -2529,17 +2651,8 @@ function IncidentTable({
                   <div className="report-actions">
                     <button className="table-action" type="button" onClick={() => onPrint?.(incident)}>Cetak / PDF</button>
                     {incident.canEdit ? (
-                      <>
-                        <button className="table-action" onClick={() => onEdit?.(incident)}>Edit</button>
-                        <button
-                          className="table-action table-action-danger"
-                          onClick={() => onDelete?.(incident)}
-                          disabled={deletingId === incident.databaseId || Boolean(deletingId)}
-                        >
-                          {deletingId === incident.databaseId ? "Menghapus..." : "Hapus"}
-                        </button>
-                      </>
-                    ) : <span className="locked-label">Sudah ditindaklanjuti</span>}
+                      <button className="table-action" onClick={() => onEdit?.(incident)}>Edit</button>
+                    ) : <span className="locked-label">{incident.receiverSignaturePath ? "Diverifikasi Karu" : "Sudah ditindaklanjuti"}</span>}
                   </div>
                 </td>
               )}
@@ -2609,7 +2722,7 @@ function IncidentEditDialog({
         <button className="icon-button modal-close" type="button" aria-label="Tutup" onClick={onClose} disabled={submitting}><Icon name="close" /></button>
         <div className="modal-icon"><Icon name="report" size={22} /></div>
         <h2 id="edit-report-title">Edit laporan</h2>
-        <p>Laporan yang belum diverifikasi dapat dikoreksi. Tanda tangan penerima tidak mengunci laporan.</p>
+        <p>Laporan dapat dikoreksi sebelum verifikasi Karu. Setelah nama, tanggal, dan paraf Karu disimpan, laporan diteruskan ke PMKP dan dikunci dari perubahan akun unit.</p>
         <form className="edit-report-form" onSubmit={onSubmit}>
           <div className="modal-reference"><span>ID laporan</span><strong>{incident.id}</strong></div>
           <FormSection number="01" title="Data pasien" description="Periksa dan koreksi data pasien terkait insiden.">
@@ -2654,7 +2767,7 @@ function IncidentEditDialog({
               </Field>
             </div>
           </FormSection>
-          <FormSection number="04" title="Penerima laporan" description="Nama bebas untuk Karu atau koordinator. Isi paraf jika laporan sudah diterima.">
+          <FormSection number="04" title="Verifikasi Karu" description="Isi nama, tanggal, dan paraf Karu setelah memeriksa laporan. Setelah disimpan, laporan diteruskan ke PMKP dan dikunci dari perubahan akun unit.">
             <div className="form-grid">
               <Field label="Nama penerima laporan"><input name="receiver_name" defaultValue={incident.receiverName ?? ""} placeholder="Nama Karu / koordinator" /></Field>
               <Field label="Tanggal diterima"><input name="received_at" type="date" defaultValue={incident.receivedAt ?? ""} /></Field>
@@ -2708,7 +2821,8 @@ function mapIncidentRecord(row: IncidentReportRecord): Incident {
     row.status === "submitted" &&
     !row.final_grade &&
     !row.verified_by &&
-    !row.verified_at;
+    !row.verified_at &&
+    !row.receiver_signature_path;
   const report: EditableReport = {
     reported_at: row.reported_at,
     patient_name: row.patient_name,

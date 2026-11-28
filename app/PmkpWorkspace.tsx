@@ -40,6 +40,9 @@ type CurrentReport = JsonRecord & {
   status: string;
   receiver_name: string | null;
   received_at: string | null;
+  attachment_path: string | null;
+  reporter_signature_path: string | null;
+  receiver_signature_path: string | null;
 };
 
 type CurrentInvestigation = JsonRecord & {
@@ -212,8 +215,12 @@ function reportGrade(report: CurrentReport, triage?: PmkpTriage): string {
   return triage?.verified_grade || report.final_grade || report.initial_grade || "Belum dinilai";
 }
 
+function isKaruVerified(report: CurrentReport): boolean {
+  return Boolean(report.receiver_name?.trim() && report.receiver_signature_path && report.received_at);
+}
+
 function isIncomingReport(report: CurrentReport, triage?: PmkpTriage): boolean {
-  return report.status.toLocaleLowerCase("id-ID") === "submitted" && !triage;
+  return report.status.toLocaleLowerCase("id-ID") === "submitted" && isKaruVerified(report) && !triage;
 }
 
 function isPriorityForTriage(
@@ -233,6 +240,9 @@ function reportWorkflowLabel(
   investigation: CurrentInvestigation | undefined,
   triage: PmkpTriage | undefined,
 ): string {
+  if (report.status.toLocaleLowerCase("id-ID") === "submitted" && !isKaruVerified(report)) {
+    return "Menunggu verifikasi Karu";
+  }
   if (triage?.investigation_type === "rca") return "Tindak lanjut RCA";
   if (triage?.investigation_type === "simple") return "Investigasi sederhana";
   if (investigation?.needs_further_investigation === true) return "Perlu tindak lanjut RCA";
@@ -306,6 +316,9 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [deleteError, setDeleteError] = useState("");
+  const [deleteNotice, setDeleteNotice] = useState("");
+  const [deletingReportId, setDeletingReportId] = useState<string | null>(null);
   const [realtimeStatus, setRealtimeStatus] = useState("Menghubungkan pembaruan langsung...");
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
@@ -319,30 +332,68 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
       supabase.from("pmkp_report_triage").select("*").order("received_at", { ascending: false }),
     ]);
 
-    if (archiveResult.error) setLoadError(`Arsip Excel gagal dimuat: ${archiveResult.error.message}`);
-    else setHistoricalReports((archiveResult.data ?? []) as unknown as HistoricalReport[]);
+    const triageErrorMessage = triageResult.error?.message.includes("pmkp_report_triage") &&
+      triageResult.error.message.includes("schema cache")
+      ? "Data triase PMKP belum tersedia di Supabase. Jalankan migrasi 202611270001_pmkp_report_triage.sql."
+      : triageResult.error && `Data triase PMKP gagal dimuat: ${triageResult.error.message}`;
+    const errors = [
+      archiveResult.error && `Arsip Excel gagal dimuat: ${archiveResult.error.message}`,
+      reportResult.error && `Laporan baru gagal dimuat: ${reportResult.error.message}`,
+      investigationResult.error && `Data investigasi gagal dimuat: ${investigationResult.error.message}`,
+      triageErrorMessage,
+    ].filter((message): message is string => Boolean(message));
+    setLoadError([...new Set(errors)].join(" "));
 
-    if (reportResult.error) {
-      setLoadError((previous) => [previous, `Laporan baru gagal dimuat: ${reportResult.error.message}`].filter(Boolean).join(" "));
-    } else {
-      setCurrentReports((reportResult.data ?? []) as unknown as CurrentReport[]);
-    }
-
-    if (investigationResult.error) {
-      setLoadError((previous) => [previous, `Data investigasi gagal dimuat: ${investigationResult.error.message}`].filter(Boolean).join(" "));
-    } else {
-      setInvestigations((investigationResult.data ?? []) as unknown as CurrentInvestigation[]);
-    }
-    if (triageResult.error) {
-      setLoadError((previous) => [previous, `Data triase PMKP gagal dimuat: ${triageResult.error.message}`].filter(Boolean).join(" "));
-    } else {
-      setTriageRecords((triageResult.data ?? []) as unknown as PmkpTriage[]);
-    }
-    if (!archiveResult.error && !reportResult.error && !investigationResult.error && !triageResult.error) {
-      setLastUpdated(new Date());
-    }
+    if (!archiveResult.error) setHistoricalReports((archiveResult.data ?? []) as unknown as HistoricalReport[]);
+    if (!reportResult.error) setCurrentReports((reportResult.data ?? []) as unknown as CurrentReport[]);
+    if (!investigationResult.error) setInvestigations((investigationResult.data ?? []) as unknown as CurrentInvestigation[]);
+    if (!triageResult.error) setTriageRecords((triageResult.data ?? []) as unknown as PmkpTriage[]);
+    if (!errors.length) setLastUpdated(new Date());
     setLoading(false);
   }, [supabase]);
+
+  async function handleDeleteReport(report: CurrentReport) {
+    if (deletingReportId) return;
+    const confirmed = window.confirm(
+      `Hapus permanen laporan ${report.report_code}? Laporan, data investigasi, keputusan triase, dan lampirannya akan dihapus dan tidak dapat dipulihkan.`,
+    );
+    if (!confirmed) return;
+
+    setDeletingReportId(report.id);
+    setDeleteError("");
+    setDeleteNotice("");
+    const { data: deletedReport, error } = await supabase
+      .from("incident_reports")
+      .delete()
+      .eq("id", report.id)
+      .select("id")
+      .maybeSingle();
+
+    if (error || !deletedReport) {
+      setDeleteError(`Laporan gagal dihapus: ${error?.message ?? "Laporan tidak ditemukan atau akses PMKP tidak aktif."}`);
+      setDeletingReportId(null);
+      return;
+    }
+
+    const filePaths = Array.from(new Set([
+      report.attachment_path,
+      report.reporter_signature_path,
+      report.receiver_signature_path,
+    ].filter((path): path is string => Boolean(path))));
+    let cleanupWarning = "";
+    if (filePaths.length) {
+      const { error: cleanupError } = await supabase.storage
+        .from("ikp-attachments")
+        .remove(filePaths);
+      if (cleanupError) {
+        cleanupWarning = ` Laporan sudah dihapus, tetapi lampiran/tanda tangannya gagal dibersihkan: ${cleanupError.message}`;
+      }
+    }
+
+    await loadRecords();
+    setDeleteNotice(cleanupWarning || `Laporan ${report.report_code} berhasil dihapus.`);
+    setDeletingReportId(null);
+  }
 
   useEffect(() => {
     void loadRecords();
@@ -444,7 +495,7 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
         <div>
           <div className="eyebrow"><span className="eyebrow-line" /> AKSES KHUSUS PMKP</div>
           <h1>Arsip &amp; tindak lanjut <span>IKP</span></h1>
-          <p className="page-lead">Data lintas unit untuk pemantauan PMKP. Tampilan ini hanya-baca; penanda RCA mengikuti data investigasi yang tersimpan.</p>
+          <p className="page-lead">Data lintas unit untuk pemantauan PMKP. PMKP dapat menghapus laporan yang keliru secara permanen; penanda RCA mengikuti data investigasi yang tersimpan.</p>
         </div>
         <button className="button button-secondary" onClick={() => void loadRecords()} disabled={loading}>
           {loading ? "Memuat..." : "Muat ulang"}
@@ -457,6 +508,8 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
       </div>
 
       {loadError && <p className="auth-error form-error" role="alert">{loadError}</p>}
+      {deleteError && <p className="auth-error form-error" role="alert">{deleteError}</p>}
+      {deleteNotice && <p className="pmkp-delete-notice" role="status">{deleteNotice}</p>}
       <section className="panel pmkp-records-panel">
         <div className="pmkp-workspace-heading">
           <div className="pmkp-tabs" role="tablist" aria-label="Menu ruang kerja PMKP">
@@ -485,7 +538,7 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
           <div className="pmkp-dashboard">
             <section className="pmkp-kpi-grid" aria-label="Ringkasan IKP">
               <button type="button" className="pmkp-kpi-card" onClick={() => setTab("incoming")}>
-                <span>Laporan masuk</span><strong>{incomingReports.length}</strong><small>Belum diterima/verifikasi PMKP</small>
+                <span>Laporan masuk</span><strong>{incomingReports.length}</strong><small>Terverifikasi Karu · menunggu triase PMKP</small>
               </button>
               <button type="button" className="pmkp-kpi-card" onClick={() => setTab("all")}>
                 <span>Laporan baru seluruh unit</span><strong>{currentReports.length}</strong><small>Arsip historis: {historicalReports.length}</small>
@@ -555,7 +608,7 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
 
             <section className="pmkp-incoming-panel">
               <div className="pmkp-chart-title">
-                <div><h3>Laporan terbaru yang menunggu tinjauan</h3><p>Masuk dari akun unit dan belum memiliki tanda terima</p></div>
+                <div><h3>Laporan terbaru yang menunggu tinjauan</h3><p>Sudah ditandatangani Karu dan menunggu triase PMKP</p></div>
                 <button type="button" className="text-link" onClick={() => setTab("incoming")}>Lihat semua ({incomingReports.length})</button>
               </div>
               {incomingReports.length ? incomingReports.slice(0, 5).map((report) => (
@@ -653,6 +706,14 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
               </div>
               <button type="button" className="button button-secondary pmkp-triage-button" onClick={() => setTriagingReport(report)}>
                 {triage ? "Perbarui keputusan triase" : "Terima &amp; lakukan triase"}
+              </button>
+              <button
+                type="button"
+                className="table-action table-action-danger pmkp-delete-button"
+                onClick={() => void handleDeleteReport(report)}
+                disabled={Boolean(deletingReportId)}
+              >
+                {deletingReportId === report.id ? "Menghapus..." : "Hapus permanen"}
               </button>
               <details className="pmkp-record-details">
                 <summary>Lihat detail laporan pasien dan investigasi</summary>
