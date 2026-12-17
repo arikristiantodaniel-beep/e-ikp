@@ -1,6 +1,6 @@
 # E-IKP
 
-Portal pelaporan Insiden Keselamatan Pasien dengan Next.js, Supabase Auth, Postgres, dan private Storage. Pengguna masuk memakai akun unit yang sudah ada; pengguna akun unit dapat membuat laporan dan mengisi satu lembar investigasi sederhana untuk laporan Biru/Hijau di unitnya. Akses PMKP belum dibuka.
+Portal pelaporan Insiden Keselamatan Pasien dengan Next.js, Supabase Auth, Postgres, dan private Storage. Pengguna akun unit dapat membuat laporan, memverifikasi laporan dengan tanda tangan Karu, serta mengajukan koreksi yang ditinjau PMKP. Akun PMKP mengelola laporan lintas unit dan tindak lanjutnya.
 
 Lembar investigasi memiliki tampilan cetak mengikuti formulir Word yang diberikan (kertas F4/Folio 215 × 330 mm); dari dialog cetak browser, hasilnya juga dapat disimpan sebagai PDF.
 
@@ -21,10 +21,10 @@ Buka `http://localhost:3000`.
 2. Di **SQL Editor**, jalankan `supabase/migrations/202611170001_initial_schema.sql` jika skema awal belum diterapkan.
 3. Periksa di **Table Editor** bahwa `incident_reports` dan `ikp_investigations` sudah ada.
 4. Jalankan `supabase/migrations/202611170002_reporter_auth_policies.sql` di SQL Editor. Migration ini membuat profil akun, policy akses Pelapor, dan private Storage bucket `ikp-attachments`.
-5. Jalankan `supabase/migrations/202611210001_reporter_report_corrections.sql`. Migration ini membatasi edit/hapus laporan pada laporan milik Pelapor yang belum diverifikasi.
+5. Jalankan `supabase/migrations/202611210001_reporter_report_corrections.sql` sebagai migration dasar. Kebijakan koreksi laporan diubah oleh migration alur permohonan PMKP yang dijalankan paling akhir.
 6. Jalankan `supabase/migrations/202611210002_simple_investigation_access.sql` untuk menambahkan kolom lembar investigasi dan akses terbatas pada unit.
 7. Jalankan `supabase/migrations/202611210003_unit_account_investigations.sql` agar akun Pelapor unit yang sudah ada dapat melihat laporan Biru/Hijau unitnya dan mengisi investigasi. RLS tetap aktif; investigasi dibatasi satu per laporan.
-8. Jalankan `supabase/migrations/202611210004_report_signatures.sql` untuk menyimpan tanda tangan pelapor/penerima di bucket privat. Nama penerima diisi sebagai teks bebas; tanda tangan penerima tidak mengunci laporan.
+8. Jalankan `supabase/migrations/202611210004_report_signatures.sql` untuk menyimpan tanda tangan pelapor/penerima di bucket privat.
 9. Jalankan `supabase/migrations/202611210005_historical_ikp_archive.sql` jika perlu menyimpan data lama dari Excel. Arsip ini terpisah dari laporan aktif; unit hanya dapat membaca baris yang departemennya cocok persis dengan unit, dan baris tanpa unit hanya dapat dibaca PMKP. RLS aktif dan tidak ada akses tulis dari browser. Beranda menampilkan ringkasan agregat lintas unit; kategori dengan jumlah kurang dari 5 disamarkan dan identitas pasien tidak dikembalikan.
 10. Untuk menjalankan arsip lokal, pastikan `SUPABASE_SERVICE_ROLE_KEY` sudah disimpan lokal di `.env.local`, lalu lakukan dry-run terlebih dahulu:
 
@@ -50,7 +50,8 @@ Buka `http://localhost:3000`.
 
    Ambil `service_role`/secret key dari pengaturan API Supabase. `SUPABASE_SERVICE_ROLE_KEY` hanya untuk importer/provisioning lokal; `GROQ_API_KEY` dipakai oleh endpoint server. Keduanya **tidak boleh** memakai awalan `NEXT_PUBLIC_`, masuk ke GitHub, atau chat.
 12. Jalankan `npm run provision:test-users` hanya bila perlu membuat akun uji Pelapor untuk setiap unit. Username akun adalah nama unit; password sama untuk semua akun uji.
-13. Login dengan akun unit yang dipilih. Buat hanya laporan sintetis saat menguji penyimpanan, pembacaan, investigasi, dan lampiran.
+13. Setelah migration lain yang dipakai project diterapkan, jalankan `supabase/migrations/202612170001_reporter_edit_requests.sql` paling akhir. Migration ini membuat permohonan koreksi, persetujuan PMKP, audit perubahan, dan aturan RLS verifikasi/koreksi.
+14. Login dengan akun unit yang dipilih. Buat hanya laporan sintetis saat menguji penyimpanan, pembacaan, investigasi, dan lampiran.
 
 Jalankan ulang `npm run dev` setelah mengubah environment. Di Vercel, atur `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, dan `GROQ_API_KEY` (server-only); `GROQ_MODEL` opsional. Setelah menambahkan atau mengganti environment, redeploy.
 
@@ -64,7 +65,7 @@ Jalankan ulang `npm run dev` setelah mengubah environment. Di Vercel, atur `NEXT
 - Publishable key memang dipakai browser; perlindungan data bergantung pada RLS. Jangan menonaktifkan RLS atau membuat policy terbuka seperti `using (true)`.
 - Jangan pernah menaruh `service_role`/secret key dalam browser, variabel `NEXT_PUBLIC_*`, GitHub, atau deployment frontend.
 - Lampiran disimpan pada bucket privat dan aksesnya dibatasi ke folder UID pengguna. Tabel menyimpan object path, bukan URL publik.
-- Kebijakan membatasi Pelapor untuk membuat dan membaca laporannya sendiri. Edit/hapus hanya tersedia sebelum laporan diterima atau diverifikasi. Akun unit juga dapat membaca laporan Biru/Hijau dalam unitnya untuk investigasi; akses PMKP belum dibuka.
+- Kebijakan membatasi Pelapor untuk membuat dan membaca laporannya sendiri. Setelah dikirim, Pelapor hanya dapat mengisi verifikasi Karu atau mengajukan permohonan perubahan; koreksi isi laporan hanya terbuka setelah disetujui PMKP dan perubahan dicatat dalam audit. Koreksi menghapus verifikasi Karu sebelumnya sehingga laporan wajib diverifikasi ulang. Akun unit juga dapat membaca laporan Biru/Hijau dalam unitnya untuk investigasi.
 - Arsip historis Excel tetap berisi data pasien sensitif. Baris dengan unit yang tidak cocok persis tidak terlihat oleh akun unit; siapkan akun PMKP berwenang sebelum memberikan akses arsip tersebut melalui aplikasi.
 
 ## Skrip

@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import type { FormEvent, ReactNode, RefObject } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { HOSPITAL_UNITS, getUnitLoginEmail } from "@/lib/units";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
@@ -21,13 +21,29 @@ type Incident = {
   incident: string;
   grade: Grade;
   status: string;
-  canEdit: boolean;
+  canVerifyKaru: boolean;
+  editRequestId: string | null;
+  editRequestStatus: "pending" | "approved" | "rejected" | "completed" | null;
+  editRequestReason: string | null;
+  editRequestFields: string[] | null;
+  editRequestDecisionNote: string | null;
   attachmentPath: string | null;
   reporterSignaturePath: string | null;
   receiverName: string | null;
   receiverSignaturePath: string | null;
   receivedAt: string | null;
   report: EditableReport;
+};
+
+type IncidentEditRequest = {
+  id: string;
+  report_id: string;
+  requested_by: string;
+  reason: string;
+  requested_fields: string[];
+  status: "pending" | "approved" | "rejected" | "completed";
+  decision_note: string | null;
+  created_at: string;
 };
 
 type PrintingIncident = {
@@ -228,70 +244,188 @@ function SignaturePad({
   name,
   helperText,
   existingSignatureUrl,
+  canvasRef,
 }: {
   name: string;
   helperText: string;
   existingSignatureUrl?: string | null;
+  canvasRef: RefObject<HTMLCanvasElement | null>;
 }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const drawingRef = useRef(false);
+  const isDrawingRef = useRef(false);
+  const activePointerIdRef = useRef<number | null>(null);
+  const lastPointRef = useRef<{ x: number; y: number } | null>(null);
+  const strokePointsRef = useRef<{ x: number; y: number }[]>([]);
+  const hasSignatureRef = useRef(false);
+  const signatureDataRef = useRef("");
+  const signatureImageRef = useRef<ImageData | null>(null);
+  const pixelRatioRef = useRef(0);
 
   function getPoint(event: React.PointerEvent<HTMLCanvasElement>) {
     const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
+    if (!canvas) return null;
     const bounds = canvas.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return null;
+    const pixelRatio = pixelRatioRef.current || 1;
     return {
-      x: ((event.clientX - bounds.left) / bounds.width) * canvas.width,
-      y: ((event.clientY - bounds.top) / bounds.height) * canvas.height,
+      x: ((event.clientX - bounds.left) * canvas.width) / (bounds.width * pixelRatio),
+      y: ((event.clientY - bounds.top) * canvas.height) / (bounds.height * pixelRatio),
     };
   }
 
+  function syncSignatureValue() {
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    const image = canvas && context
+      ? context.getImageData(0, 0, canvas.width, canvas.height)
+      : null;
+    const hasInk = image
+      ? image.data.some((value, index) => index % 4 === 3 && value !== 0)
+      : false;
+    const signatureData = canvas && hasInk ? canvas.toDataURL("image/png") : "";
+    signatureDataRef.current = signatureData;
+    hasSignatureRef.current = Boolean(signatureData);
+    signatureImageRef.current = hasInk ? image : null;
+    if (inputRef.current) inputRef.current.value = signatureData;
+  }
+
+  function restoreSignatureIfCanvasWasCleared() {
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    const savedImage = signatureImageRef.current;
+    if (!canvas || !context || !savedImage) return;
+
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const hasInk = pixels.some((value, index) => index % 4 === 3 && value !== 0);
+    if (!hasInk && savedImage.width === canvas.width && savedImage.height === canvas.height) {
+      context.putImageData(savedImage, 0, 0);
+      hasSignatureRef.current = true;
+      if (inputRef.current) inputRef.current.value = signatureDataRef.current;
+    }
+  }
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const bounds = canvas.getBoundingClientRect();
+    const pixelRatio = Math.max(1, window.devicePixelRatio || 1);
+    const width = Math.max(1, Math.round((bounds.width || 900) * pixelRatio));
+    const height = Math.max(1, Math.round((bounds.height || 180) * pixelRatio));
+
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    context.lineCap = "round";
+    context.lineJoin = "round";
+    context.lineWidth = 4;
+    pixelRatioRef.current = pixelRatio;
+  }, [canvasRef]);
+
   function beginDrawing(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (event.button !== 0 || isDrawingRef.current) return;
     event.preventDefault();
+    event.stopPropagation();
     const canvas = canvasRef.current;
     const context = canvas?.getContext("2d");
     if (!canvas || !context) return;
-    canvas.setPointerCapture(event.pointerId);
     const point = getPoint(event);
+    if (!point) return;
+    canvas.setPointerCapture(event.pointerId);
     context.beginPath();
     context.moveTo(point.x, point.y);
     context.strokeStyle = "#111";
     context.lineWidth = 4;
     context.lineCap = "round";
     context.lineJoin = "round";
-    drawingRef.current = true;
+    isDrawingRef.current = true;
+    activePointerIdRef.current = event.pointerId;
+    lastPointRef.current = point;
+    strokePointsRef.current = [point];
   }
 
   function continueDrawing(event: React.PointerEvent<HTMLCanvasElement>) {
-    if (!drawingRef.current) return;
-    const context = canvasRef.current?.getContext("2d");
-    if (!context) return;
+    if (!isDrawingRef.current || activePointerIdRef.current !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    if (!canvas || !context) return;
     const point = getPoint(event);
+    if (!point) return;
     context.lineTo(point.x, point.y);
     context.stroke();
+    lastPointRef.current = point;
+    strokePointsRef.current.push(point);
   }
 
-  function finishDrawing(event: React.PointerEvent<HTMLCanvasElement>) {
-    if (!drawingRef.current) return;
-    const context = canvasRef.current?.getContext("2d");
-    if (context) {
-      const point = getPoint(event);
-      context.lineTo(point.x + 0.1, point.y + 0.1);
+  function finishDrawing(event: React.PointerEvent<HTMLCanvasElement>, drawFinalPoint = true) {
+    if (!isDrawingRef.current || activePointerIdRef.current !== event.pointerId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const canvas = canvasRef.current;
+    const context = canvas?.getContext("2d");
+    const point = drawFinalPoint ? getPoint(event) : null;
+    if (context && point) {
+      const lastPoint = lastPointRef.current;
+      if (lastPoint && lastPoint.x === point.x && lastPoint.y === point.y) {
+        context.lineTo(point.x + 0.1, point.y + 0.1);
+      } else {
+        context.lineTo(point.x, point.y);
+      }
       context.stroke();
+      lastPointRef.current = point;
+      strokePointsRef.current.push(point);
     }
-    drawingRef.current = false;
-    if (canvasRef.current && inputRef.current) {
-      inputRef.current.value = canvasRef.current.toDataURL("image/png");
+
+    const pointerId = activePointerIdRef.current;
+    isDrawingRef.current = false;
+    activePointerIdRef.current = null;
+    lastPointRef.current = null;
+    strokePointsRef.current = [];
+    syncSignatureValue();
+
+    if (canvas && pointerId !== null && canvas.hasPointerCapture(pointerId)) {
+      canvas.releasePointerCapture(pointerId);
+    }
+    requestAnimationFrame(restoreSignatureIfCanvasWasCleared);
+  }
+
+  function cancelDrawing(event: React.PointerEvent<HTMLCanvasElement>) {
+    finishDrawing(event, false);
+  }
+
+  function handleLostPointerCapture(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (isDrawingRef.current && activePointerIdRef.current === event.pointerId) {
+      finishDrawing(event, false);
+    } else {
+      restoreSignatureIfCanvasWasCleared();
     }
   }
 
   function clearDrawing() {
     const canvas = canvasRef.current;
     const context = canvas?.getContext("2d");
-    if (canvas && context) context.clearRect(0, 0, canvas.width, canvas.height);
+    if (canvas && context) {
+      context.save();
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      context.restore();
+    }
     if (inputRef.current) inputRef.current.value = "";
-    drawingRef.current = false;
+    signatureDataRef.current = "";
+    signatureImageRef.current = null;
+    hasSignatureRef.current = false;
+    isDrawingRef.current = false;
+    lastPointRef.current = null;
+    strokePointsRef.current = [];
+    if (canvas && activePointerIdRef.current !== null &&
+        canvas.hasPointerCapture(activePointerIdRef.current)) {
+      canvas.releasePointerCapture(activePointerIdRef.current);
+    }
+    activePointerIdRef.current = null;
   }
 
   return (
@@ -308,11 +442,12 @@ function SignaturePad({
         width={900}
         height={180}
         aria-label="Area untuk menggambar tanda tangan"
+        style={{ touchAction: "none", userSelect: "none", WebkitUserSelect: "none" }}
         onPointerDown={beginDrawing}
         onPointerMove={continueDrawing}
         onPointerUp={finishDrawing}
-        onPointerCancel={finishDrawing}
-        onLostPointerCapture={finishDrawing}
+        onPointerCancel={cancelDrawing}
+        onLostPointerCapture={handleLostPointerCapture}
       />
       <input ref={inputRef} type="hidden" name={name} />
       <div className="signature-pad-footer">
@@ -500,14 +635,18 @@ export default function Portal() {
   const [authError, setAuthError] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [reportsLoading, setReportsLoading] = useState(false);
+  const [editRequestsAvailable, setEditRequestsAvailable] = useState(false);
   const [historicalSummary, setHistoricalSummary] = useState<HistoricalArchiveSummary | null>(null);
   const [historicalSummaryLoading, setHistoricalSummaryLoading] = useState(false);
   const [historicalSummaryError, setHistoricalSummaryError] = useState("");
   const [reportSubmitting, setReportSubmitting] = useState(false);
   const [editingIncident, setEditingIncident] = useState<Incident | null>(null);
+  const [incidentDialogMode, setIncidentDialogMode] = useState<"verify" | "request" | "correct" | null>(null);
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [reportActionError, setReportActionError] = useState("");
   const [configurationError, setConfigurationError] = useState("");
+  const reporterSignatureCanvasRef = useRef<HTMLCanvasElement>(null);
+  const receiverSignatureCanvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -545,6 +684,7 @@ export default function Portal() {
     if (!supabase || !session?.user.id) {
       setProfile(null);
       setIncidents([]);
+      setEditRequestsAvailable(false);
       return;
     }
 
@@ -584,21 +724,8 @@ export default function Portal() {
         }
 
         setPage("home");
-        const { data: rows, error: reportsError } = await supabase
-          .from("incident_reports")
-          .select("*")
-          .eq("created_by", session.user.id)
-          .order("reported_at", { ascending: false });
-
+        await refreshReports();
         if (!active) return;
-        if (reportsError) {
-          setAuthError(`Gagal memuat laporan: ${reportsError.message}`);
-          setReportsLoading(false);
-          return;
-        }
-
-        setIncidents((rows ?? []).map((row) => mapIncidentRecord(row as IncidentReportRecord)));
-        setReportsLoading(false);
       });
 
     return () => {
@@ -840,19 +967,48 @@ export default function Portal() {
   async function refreshReports() {
     if (!supabase || !session?.user.id) return;
     setReportsLoading(true);
-    const { data: rows, error } = await supabase
-      .from("incident_reports")
-      .select("*")
-      .eq("created_by", session.user.id)
-      .order("reported_at", { ascending: false });
+    const [reportsResult, requestsResult] = await Promise.all([
+      supabase
+        .from("incident_reports")
+        .select("*")
+        .eq("created_by", session.user.id)
+        .order("reported_at", { ascending: false }),
+      supabase
+        .from("incident_edit_requests")
+        .select("id, report_id, requested_by, reason, requested_fields, status, decision_note, created_at")
+        .eq("requested_by", session.user.id)
+        .order("created_at", { ascending: false }),
+    ]);
 
-    if (error) {
-      setAuthError(`Gagal memuat laporan: ${error.message}`);
+    if (reportsResult.error) {
+      setAuthError(`Gagal memuat laporan: ${reportsResult.error.message}`);
       setReportsLoading(false);
       return;
     }
 
-    setIncidents((rows ?? []).map((row) => mapIncidentRecord(row as IncidentReportRecord)));
+    if (requestsResult.error) {
+      setEditRequestsAvailable(false);
+      setAuthError(
+        requestsResult.error.message.includes("incident_edit_requests") &&
+          requestsResult.error.message.toLowerCase().includes("schema cache")
+          ? "Permohonan perubahan belum tersedia di Supabase. Jalankan migration 202612170001_reporter_edit_requests.sql; jika tabel sudah dibuat, muat ulang schema API Supabase."
+          : `Permohonan perubahan gagal dimuat: ${requestsResult.error.message}`,
+      );
+      setIncidents((reportsResult.data ?? []).map((row) => mapIncidentRecord(row as IncidentReportRecord)));
+      setReportsLoading(false);
+      return;
+    }
+
+    setEditRequestsAvailable(true);
+    const latestRequestByReport = new Map<string, IncidentEditRequest>();
+    for (const request of (requestsResult.data ?? []) as IncidentEditRequest[]) {
+      if (!latestRequestByReport.has(request.report_id)) {
+        latestRequestByReport.set(request.report_id, request);
+      }
+    }
+
+    setIncidents((reportsResult.data ?? []).map((row) =>
+      mapIncidentRecord(row as IncidentReportRecord, latestRequestByReport.get(row.id) ?? null)));
     setReportsLoading(false);
   }
 
@@ -865,7 +1021,11 @@ export default function Portal() {
 
     const form = event.currentTarget;
     try {
-      syncSignatureInputFromCanvas(form, "reporter_signature_data");
+      syncSignatureInputFromCanvas(
+        form,
+        "reporter_signature_data",
+        reporterSignatureCanvasRef.current,
+      );
     } catch (error) {
       showNotice(error instanceof Error ? error.message : "Tanda tangan tidak dapat dibaca.");
       return;
@@ -996,18 +1156,119 @@ export default function Portal() {
     showNotice("Laporan berhasil disimpan ke Supabase.");
   }
 
-  async function handleEditSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleKaruVerificationSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!supabase || !session?.user.id || !profile || !editingIncident) return;
+    if (!supabase || !session?.user.id || !editingIncident) return;
 
     const form = event.currentTarget;
     try {
-      syncSignatureInputFromCanvas(form, "receiver_signature_data");
+      syncSignatureInputFromCanvas(form, "receiver_signature_data", receiverSignatureCanvasRef.current);
     } catch (error) {
-      setReportActionError(error instanceof Error ? error.message : "Tanda tangan penerima tidak dapat dibaca.");
+      setReportActionError(error instanceof Error ? error.message : "Tanda tangan Karu tidak dapat dibaca.");
       return;
     }
+
     const formData = new FormData(form);
+    const receiverName = String(formData.get("receiver_name") ?? "").trim();
+    const receivedAt = String(formData.get("received_at") ?? "").trim();
+    const signatureData = String(formData.get("receiver_signature_data") ?? "");
+    if (!receiverName || !receivedAt || !signatureData) {
+      setReportActionError("Nama Karu, tanggal verifikasi, dan tanda tangan wajib diisi.");
+      return;
+    }
+
+    let signatureBlob: Blob;
+    try {
+      signatureBlob = signatureDataUrlToBlob(signatureData);
+    } catch (error) {
+      setReportActionError(error instanceof Error ? error.message : "Tanda tangan Karu tidak valid.");
+      return;
+    }
+
+    setEditSubmitting(true);
+    setReportActionError("");
+    const signaturePath = `${session.user.id}/${editingIncident.databaseId}/receiver-signature-${crypto.randomUUID()}.png`;
+    const { error: uploadError } = await supabase.storage
+      .from("ikp-attachments")
+      .upload(signaturePath, signatureBlob, { contentType: "image/png", upsert: false });
+    if (uploadError) {
+      setReportActionError(`Tanda tangan Karu gagal diunggah: ${uploadError.message}`);
+      setEditSubmitting(false);
+      return;
+    }
+
+    const { data, error } = await supabase
+      .from("incident_reports")
+      .update({
+        receiver_name: receiverName,
+        receiver_signature_path: signaturePath,
+        received_at: receivedAt,
+      })
+      .eq("id", editingIncident.databaseId)
+      .select("id")
+      .maybeSingle();
+
+    if (error || !data) {
+      const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove([signaturePath]);
+      setReportActionError(
+        `Verifikasi Karu gagal disimpan: ${error?.message ?? "Laporan tidak dapat diverifikasi."}` +
+          (cleanupError ? ` Tanda tangan gagal dibersihkan: ${cleanupError.message}` : ""),
+      );
+      setEditSubmitting(false);
+      return;
+    }
+
+    setEditingIncident({
+      ...editingIncident,
+      canVerifyKaru: false,
+      receiverName,
+      receiverSignaturePath: signaturePath,
+      receivedAt,
+    });
+    setEditSubmitting(false);
+    await refreshReports();
+    showNotice("Verifikasi Karu berhasil disimpan. Laporan diteruskan ke PMKP.");
+  }
+
+  async function handleEditRequestSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !session?.user.id || !editingIncident) return;
+
+    const formData = new FormData(event.currentTarget);
+    const reason = String(formData.get("reason") ?? "").trim();
+    const requestedFields = formData.getAll("requested_fields").map(String);
+    if (reason.length < 10 || requestedFields.length === 0) {
+      setReportActionError("Pilih minimal satu bagian laporan dan isi alasan minimal 10 karakter.");
+      return;
+    }
+
+    setEditSubmitting(true);
+    setReportActionError("");
+    const { error } = await supabase.from("incident_edit_requests").insert({
+      report_id: editingIncident.databaseId,
+      requested_by: session.user.id,
+      reason,
+      requested_fields: requestedFields,
+    });
+
+    if (error) {
+      setReportActionError(`Permohonan perubahan gagal dikirim: ${error.message}`);
+      setEditSubmitting(false);
+      return;
+    }
+
+    setEditingIncident(null);
+    setIncidentDialogMode(null);
+    setEditSubmitting(false);
+    await refreshReports();
+    showNotice("Permohonan perubahan dikirim ke PMKP.");
+  }
+
+  async function handleApprovedCorrectionSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !session?.user.id || !editingIncident || editingIncident.editRequestStatus !== "approved") return;
+
+    const formData = new FormData(event.currentTarget);
     const file = formData.get("attachment");
     if (file instanceof File && file.size > 10 * 1024 * 1024) {
       setReportActionError("Ukuran lampiran melebihi batas 10 MB.");
@@ -1018,146 +1279,109 @@ export default function Portal() {
       return;
     }
 
-    const receiverSignatureData = String(formData.get("receiver_signature_data") ?? "");
-    const enteredReceiverName = String(formData.get("receiver_name") ?? "").trim();
-    const receiverName = enteredReceiverName || editingIncident.receiverName || "";
-    let receiverSignatureBlob: Blob | null = null;
-    if (receiverSignatureData) {
-      try {
-        receiverSignatureBlob = signatureDataUrlToBlob(receiverSignatureData);
-      } catch (error) {
-        setReportActionError(error instanceof Error ? error.message : "Tanda tangan penerima tidak valid.");
-        return;
-      }
-    }
-
-    if (receiverName && !receiverSignatureBlob && !editingIncident.receiverSignaturePath) {
-      setReportActionError("Gambarkan tanda tangan penerima untuk menyimpan nama penerima.");
-      return;
-    }
-    if (receiverName && receiverName !== (editingIncident.receiverName ?? "") && editingIncident.receiverSignaturePath && !receiverSignatureBlob) {
-      setReportActionError("Gambarkan ulang tanda tangan penerima setelah mengubah namanya.");
-      return;
-    }
-    if (receiverSignatureBlob && !receiverName) {
-      setReportActionError("Isi nama penerima sebelum menambahkan tanda tangan.");
-      return;
-    }
-
     setEditSubmitting(true);
     setReportActionError("");
-    const previousAttachmentPath = editingIncident.attachmentPath;
-    let attachmentPath = previousAttachmentPath;
+    let attachmentPath = editingIncident.attachmentPath;
     let uploadedAttachmentPath: string | null = null;
-    const previousReceiverSignaturePath = editingIncident.receiverSignaturePath;
-    let receiverSignaturePath = previousReceiverSignaturePath;
-    let uploadedReceiverSignaturePath: string | null = null;
-
-    if (receiverSignatureBlob) {
-      uploadedReceiverSignaturePath = `${session.user.id}/${editingIncident.databaseId}/receiver-signature-${crypto.randomUUID()}.png`;
-      const { error: signatureUploadError } = await supabase.storage
-        .from("ikp-attachments")
-        .upload(uploadedReceiverSignaturePath, receiverSignatureBlob, { contentType: "image/png", upsert: false });
-      if (signatureUploadError) {
-        setReportActionError(`Tanda tangan penerima gagal diunggah: ${signatureUploadError.message}`);
-        setEditSubmitting(false);
-        return;
-      }
-      receiverSignaturePath = uploadedReceiverSignaturePath;
-    }
-
     if (file instanceof File && file.size > 0) {
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
       uploadedAttachmentPath = `${session.user.id}/${editingIncident.databaseId}/${crypto.randomUUID()}-${safeName}`;
-      const { error: uploadError } = await supabase.storage
+      const { error } = await supabase.storage
         .from("ikp-attachments")
         .upload(uploadedAttachmentPath, file, { contentType: file.type, upsert: false });
-
-      if (uploadError) {
-        let message = `Lampiran gagal diunggah: ${uploadError.message}`;
-        if (uploadedReceiverSignaturePath) {
-          const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove([uploadedReceiverSignaturePath]);
-          if (cleanupError) message += ` Tanda tangan baru juga gagal dibersihkan: ${cleanupError.message}`;
-        }
-        setReportActionError(message);
+      if (error) {
+        setReportActionError(`Lampiran gagal diunggah: ${error.message}`);
         setEditSubmitting(false);
         return;
       }
       attachmentPath = uploadedAttachmentPath;
     }
 
-    const impact = String(formData.get("impact") ?? "");
-    const probability = String(formData.get("probability") ?? "");
+    const report = editingIncident.report;
+    const formString = (name: string, fallback: string) => {
+      const value = formData.get(name);
+      return value === null ? fallback : String(value).trim();
+    };
+    const impact = formString("impact", report.impact);
+    const probability = formString("probability", report.probability);
+    const reportedAtInput = formData.get("reported_at");
     const payload = {
-      reported_at: new Date(`${String(formData.get("reported_at"))}T12:00:00+07:00`).toISOString(),
-      patient_name: String(formData.get("patient_name") ?? "").trim(),
-      medical_record_number: String(formData.get("medical_record_number") ?? "").trim(),
-      patient_age: String(formData.get("patient_age") ?? "").trim(),
-      age_group: String(formData.get("age_group") ?? ""),
-      gender: String(formData.get("gender") ?? ""),
-      payer: String(formData.get("payer") ?? ""),
-      incident_date: String(formData.get("incident_date") ?? ""),
-      incident_time: String(formData.get("incident_time") ?? ""),
-      incident_summary: String(formData.get("incident_summary") ?? "").trim(),
-      chronology: String(formData.get("chronology") ?? "").trim(),
-      incident_type: String(formData.get("incident_type") ?? ""),
-      related_service: String(formData.get("related_service") ?? ""),
+      reported_at: reportedAtInput
+        ? new Date(`${String(reportedAtInput)}T12:00:00+07:00`).toISOString()
+        : report.reported_at,
+      patient_name: formString("patient_name", report.patient_name),
+      medical_record_number: formString("medical_record_number", report.medical_record_number),
+      patient_age: formString("patient_age", report.patient_age),
+      age_group: formString("age_group", report.age_group),
+      gender: formString("gender", report.gender),
+      payer: formString("payer", report.payer),
+      incident_date: formString("incident_date", report.incident_date),
+      incident_time: formString("incident_time", report.incident_time),
+      incident_summary: formString("incident_summary", report.incident_summary),
+      chronology: formString("chronology", report.chronology),
+      incident_type: formString("incident_type", report.incident_type),
+      related_service: formString("related_service", report.related_service),
       impact,
       probability,
-      first_reporter: String(formData.get("first_reporter") ?? ""),
-      incident_concerns: String(formData.get("incident_concerns") ?? ""),
-      incident_location: String(formData.get("incident_location") ?? "").trim(),
-      responsible_department: String(formData.get("responsible_department") ?? ""),
-      immediate_action: String(formData.get("immediate_action") ?? "").trim(),
-      action_taken_by: String(formData.get("action_taken_by") ?? ""),
-      happened_before: formData.get("happened_before") === "Ya",
-      previous_prevention: String(formData.get("previous_prevention") ?? "").trim() || null,
-      reporter_name: String(formData.get("reporter_name") ?? "").trim(),
+      first_reporter: formString("first_reporter", report.first_reporter),
+      incident_concerns: formString("incident_concerns", report.incident_concerns),
+      incident_location: formString("incident_location", report.incident_location),
+      responsible_department: formString("responsible_department", report.responsible_department),
+      immediate_action: formString("immediate_action", report.immediate_action),
+      action_taken_by: formString("action_taken_by", report.action_taken_by),
+      happened_before: formData.has("happened_before")
+        ? formData.get("happened_before") === "Ya"
+        : report.happened_before,
+      previous_prevention: formString("previous_prevention", report.previous_prevention).trim() || null,
+      reporter_name: formString("reporter_name", report.reporter_name),
       attachment_path: attachmentPath,
-      receiver_name: receiverName || null,
-      receiver_signature_path: receiverSignaturePath,
-      received_at: receiverName
-        ? String(formData.get("received_at") ?? "").trim() || editingIncident.receivedAt || getJakartaDate()
-        : null,
     };
 
-    const { data: updatedReport, error } = await supabase
+    const existing = editingIncident.report as unknown as Record<string, unknown>;
+    const hasChanged = Boolean(uploadedAttachmentPath) || Object.entries(payload).some(([key, value]) => {
+      if (key === "reported_at") {
+        return String(value).slice(0, 10) !== String(existing[key] ?? "").slice(0, 10);
+      }
+      if (key === "previous_prevention") return Boolean(value) !== Boolean(existing[key]);
+      return value !== existing[key];
+    });
+    if (!hasChanged) {
+      if (uploadedAttachmentPath) {
+        const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove([uploadedAttachmentPath]);
+        if (cleanupError) {
+          setReportActionError(`Tidak ada perubahan laporan dan lampiran baru gagal dibersihkan: ${cleanupError.message}`);
+          setEditSubmitting(false);
+          return;
+        }
+      }
+      setReportActionError("Belum ada perubahan pada laporan. Ubah bagian yang dimohonkan sebelum menyimpan.");
+      setEditSubmitting(false);
+      return;
+    }
+
+    const { data, error } = await supabase
       .from("incident_reports")
       .update(payload)
       .eq("id", editingIncident.databaseId)
       .select("id")
       .maybeSingle();
 
-    if (error || !updatedReport) {
-      let message = error?.message ?? "Laporan tidak dapat diubah; mungkin sudah diterima atau diverifikasi.";
-      const newUploadPaths = [uploadedAttachmentPath, uploadedReceiverSignaturePath]
-        .filter((path): path is string => Boolean(path));
-      if (newUploadPaths.length) {
-        const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove(newUploadPaths);
-        if (cleanupError) message += ` Pembersihan berkas baru juga gagal: ${cleanupError.message}`;
+    if (error || !data) {
+      let message = error?.message ?? "Persetujuan perubahan sudah tidak aktif.";
+      if (uploadedAttachmentPath) {
+        const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove([uploadedAttachmentPath]);
+        if (cleanupError) message += ` Lampiran baru gagal dibersihkan: ${cleanupError.message}`;
       }
-      setReportActionError(`Perubahan gagal disimpan: ${message}`);
+      setReportActionError(`Koreksi gagal disimpan: ${message}`);
       setEditSubmitting(false);
       return;
     }
 
     setEditingIncident(null);
+    setIncidentDialogMode(null);
     setEditSubmitting(false);
     await refreshReports();
-
-    const obsoleteFilePaths = [
-      uploadedAttachmentPath && previousAttachmentPath ? previousAttachmentPath : null,
-      uploadedReceiverSignaturePath && previousReceiverSignaturePath ? previousReceiverSignaturePath : null,
-    ].filter((path): path is string => Boolean(path));
-    if (obsoleteFilePaths.length) {
-      const { error: cleanupError } = await supabase.storage.from("ikp-attachments").remove(obsoleteFilePaths);
-      if (cleanupError) {
-        setReportActionError(`Laporan berhasil diperbarui, tetapi berkas lama gagal dibersihkan: ${cleanupError.message}`);
-        return;
-      }
-    }
-
-    showNotice("Laporan berhasil diperbarui.");
+    showNotice("Koreksi tersimpan. Laporan dikunci kembali dan harus diverifikasi Karu ulang.");
   }
 
   const navItems: { key: PageKey; label: string; icon: string }[] = profile?.role === "pmkp"
@@ -1494,9 +1718,14 @@ export default function Portal() {
                     <Field label="Nama pelapor"><input required name="reporter_name" type="text" placeholder="Nama lengkap pelapor" /></Field>
                     <Field label="Tanggal melapor"><input required name="reported_at" type="date" defaultValue={new Date().toISOString().slice(0, 10)} /></Field>
                     <Field label="Orang pertama yang melapor"><select required name="first_reporter" defaultValue=""><option value="" disabled>Pilih pelapor pertama</option><option>Karyawan (dokter / perawat / lainnya)</option><option>Pasien</option><option>Keluarga / pendamping</option><option>Pengunjung</option><option>Lainnya</option></select></Field>
-                    <Field label="Tanda tangan / paraf pelapor" className="field-full">
-                      <SignaturePad name="reporter_signature_data" helperText="Tanda tangan wajib diisi; gunakan mouse atau layar sentuh." />
-                    </Field>
+                    <div className="field field-full">
+                      <span className="field-label">Tanda tangan / paraf pelapor</span>
+                      <SignaturePad
+                        name="reporter_signature_data"
+                        helperText="Tanda tangan wajib diisi; gunakan mouse atau layar sentuh."
+                        canvasRef={reporterSignatureCanvasRef}
+                      />
+                    </div>
                   </div>
                 </FormSection>
                 <div className="form-footer">
@@ -1536,7 +1765,17 @@ export default function Portal() {
               <section className="panel data-panel">
                 <div className="panel-heading"><div><h3>Daftar laporan insiden</h3><p>Data aktual dari Supabase, dibatasi oleh Row Level Security</p></div><span className="data-count">{filteredIncidents.length} laporan</span></div>
                 {reportActionError && !editingIncident && <p className="auth-error form-error" role="alert">{reportActionError}</p>}
-                {reportsLoading ? <div className="empty-state">Memuat laporan dari Supabase...</div> : filteredIncidents.length === 0 ? <div className="empty-state">Belum ada laporan yang cocok.</div> : <IncidentTable incidents={filteredIncidents} onPrint={handleReportPrint} onEdit={(incident) => { setReportActionError(""); setEditingIncident(incident); }} compact manage />}
+                {reportsLoading ? <div className="empty-state">Memuat laporan dari Supabase...</div> : filteredIncidents.length === 0 ? <div className="empty-state">Belum ada laporan yang cocok.</div> : <IncidentTable
+                  incidents={filteredIncidents}
+                  onAction={(incident, mode) => {
+                    setReportActionError("");
+                    setIncidentDialogMode(mode);
+                    setEditingIncident(incident);
+                  }}
+                  compact
+                  manage
+                  editRequestsAvailable={editRequestsAvailable}
+                />}
                 <div className="table-footnote"><span><i /> Unit: {profile.unit}</span><span>Akses akun Pelapor</span></div>
               </section>
             </div>
@@ -1546,20 +1785,53 @@ export default function Portal() {
         </div>
       </section>
 
-      {editingIncident && supabase && (
-        <IncidentEditDialog
+      {editingIncident && incidentDialogMode === "verify" && (
+        <KaruVerificationDialog
           incident={editingIncident}
-          unit={profile.unit}
-          supabase={supabase}
+          submitting={editSubmitting}
+          error={reportActionError}
+          canvasRef={receiverSignatureCanvasRef}
+          onPrint={handleReportPrint}
+          onClose={() => {
+            if (!editSubmitting) {
+              setEditingIncident(null);
+              setIncidentDialogMode(null);
+              setReportActionError("");
+            }
+          }}
+          onSubmit={handleKaruVerificationSubmit}
+        />
+      )}
+      {editingIncident && incidentDialogMode === "request" && (
+        <EditRequestDialog
+          incident={editingIncident}
           submitting={editSubmitting}
           error={reportActionError}
           onClose={() => {
             if (!editSubmitting) {
               setEditingIncident(null);
+              setIncidentDialogMode(null);
               setReportActionError("");
             }
           }}
-          onSubmit={handleEditSubmit}
+          onSubmit={handleEditRequestSubmit}
+        />
+      )}
+      {editingIncident && incidentDialogMode === "correct" && (
+        <ReportCorrectionDialog
+          incident={editingIncident}
+          unit={profile.unit}
+          allowedFields={editingIncident.editRequestFields ?? []}
+          submitting={editSubmitting}
+          error={reportActionError}
+          onClose={() => {
+            if (!editSubmitting) {
+              setEditingIncident(null);
+              setIncidentDialogMode(null);
+              setReportActionError("");
+            }
+          }}
+          onSubmit={handleApprovedCorrectionSubmit}
         />
       )}
     </main>
@@ -1766,25 +2038,28 @@ function getJakartaDate(): string {
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
-function syncSignatureInputFromCanvas(form: HTMLFormElement, inputName: string) {
+function getCanvasSignatureData(canvas: HTMLCanvasElement): string {
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Area tanda tangan tidak dapat dibaca.");
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+  for (let alphaIndex = 3; alphaIndex < pixels.length; alphaIndex += 4) {
+    if (pixels[alphaIndex] !== 0) return canvas.toDataURL("image/png");
+  }
+  return "";
+}
+
+function syncSignatureInputFromCanvas(
+  form: HTMLFormElement,
+  inputName: string,
+  canvas: HTMLCanvasElement | null,
+) {
   const input = form.elements.namedItem(inputName);
-  const canvas = form.querySelector<HTMLCanvasElement>("canvas.signature-canvas");
   if (!(input instanceof HTMLInputElement) || !canvas) {
     throw new Error("Area tanda tangan tidak ditemukan.");
   }
 
-  const context = canvas.getContext("2d");
-  if (!context) throw new Error("Area tanda tangan tidak dapat dibaca.");
-  const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-  let hasSignature = false;
-  for (let alphaIndex = 3; alphaIndex < pixels.length; alphaIndex += 4) {
-    if (pixels[alphaIndex] !== 0) {
-      hasSignature = true;
-      break;
-    }
-  }
-
-  input.value = hasSignature ? canvas.toDataURL("image/png") : "";
+  const signatureData = getCanvasSignatureData(canvas);
+  if (signatureData) input.value = signatureData;
 }
 
 function signatureDataUrlToBlob(dataUrl: string): Blob {
@@ -2622,16 +2897,16 @@ function FormSection({ number, title, description, children }: { number: string;
 
 function IncidentTable({
   incidents,
-  onPrint,
-  onEdit,
+  onAction,
   compact = false,
   manage = false,
+  editRequestsAvailable = true,
 }: {
   incidents: Incident[];
-  onPrint?: (incident: Incident) => void;
-  onEdit?: (incident: Incident) => void;
+  onAction?: (incident: Incident, mode: "verify" | "request" | "correct") => void;
   compact?: boolean;
   manage?: boolean;
+  editRequestsAvailable?: boolean;
 }) {
   return (
     <div className={`table-scroll ${compact ? "table-compact" : ""}`}>
@@ -2649,10 +2924,26 @@ function IncidentTable({
               {manage && (
                 <td>
                   <div className="report-actions">
-                    <button className="table-action" type="button" onClick={() => onPrint?.(incident)}>Cetak / PDF</button>
-                    {incident.canEdit ? (
-                      <button className="table-action" onClick={() => onEdit?.(incident)}>Edit</button>
-                    ) : <span className="locked-label">{incident.receiverSignaturePath ? "Diverifikasi Karu" : "Sudah ditindaklanjuti"}</span>}
+                    {incident.editRequestStatus === "approved" ? (
+                      <button className="table-action" onClick={() => onAction?.(incident, "correct")}>Perbaiki laporan</button>
+                    ) : incident.canVerifyKaru ? (
+                      <button className="table-action" onClick={() => onAction?.(incident, "verify")}>Verifikasi Karu</button>
+                    ) : incident.receiverSignaturePath ? (
+                      <button className="table-action" onClick={() => onAction?.(incident, "verify")}>Lihat verifikasi Karu</button>
+                    ) : <span className="locked-label">{incident.status}</span>}
+                    {incident.editRequestStatus === "pending" ? (
+                      <span className="locked-label">Permohonan menunggu PMKP</span>
+                    ) : incident.editRequestStatus === "approved" ? (
+                      <span className="locked-label">Perbaikan disetujui PMKP</span>
+                    ) : !editRequestsAvailable ? (
+                      <span className="locked-label" title="Jalankan migration permohonan perubahan di Supabase terlebih dahulu.">
+                        Permohonan belum tersedia
+                      </span>
+                    ) : (
+                      <button className="table-action" onClick={() => onAction?.(incident, "request")}>
+                        {incident.editRequestStatus === "rejected" ? "Ajukan ulang perubahan" : "Permohonan perubahan"}
+                      </button>
+                    )}
                   </div>
                 </td>
               )}
@@ -2664,10 +2955,205 @@ function IncidentTable({
   );
 }
 
-function IncidentEditDialog({
+function ReviewField({ label, value, wide = false }: { label: string; value: ReactNode; wide?: boolean }) {
+  return (
+    <div className={`report-review-field${wide ? " report-review-field-wide" : ""}`}>
+      <dt>{label}</dt>
+      <dd>{value || "—"}</dd>
+    </div>
+  );
+}
+
+function KaruVerificationDialog({
+  incident,
+  submitting,
+  error,
+  canvasRef,
+  onPrint,
+  onClose,
+  onSubmit,
+}: {
+  incident: Incident;
+  submitting: boolean;
+  error: string;
+  canvasRef: RefObject<HTMLCanvasElement | null>;
+  onPrint: (incident: Incident) => void;
+  onClose: () => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+}) {
+  const report = incident.report;
+  const verified = Boolean(incident.receiverSignaturePath);
+  const incidentTypeLabels: Record<string, string> = {
+    KPC: "Kondisi Potensial Cedera (KPC)",
+    KNC: "Kejadian Nyaris Cedera (KNC)",
+    KTC: "Kejadian Tidak Cedera (KTC)",
+    KTD: "Kejadian Tidak Diharapkan (KTD)",
+    Sentinel: "Kejadian Sentinel",
+  };
+  const impactLabels: Record<string, string> = {
+    "1": "Tidak ada cedera",
+    "2": "Cedera ringan",
+    "3": "Cedera sedang / reversibel",
+    "4": "Cedera berat / irreversibel",
+    "5": "Kematian",
+  };
+  const probabilityLabels: Record<string, string> = {
+    "1": "Sangat jarang (>5 tahun/kali)",
+    "2": "Jarang (>2–5 tahun/kali)",
+    "3": "Mungkin (1–2 tahun/kali)",
+    "4": "Sering (beberapa kali/tahun)",
+    "5": "Sangat sering (tiap minggu/bulan)",
+  };
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !submitting) onClose();
+    }}>
+      <section className="grade-modal report-edit-modal" role="dialog" aria-modal="true" aria-labelledby="karu-verification-title">
+        <button className="icon-button modal-close" type="button" aria-label="Tutup" onClick={onClose} disabled={submitting}><Icon name="close" /></button>
+        <div className="modal-icon"><Icon name="shield" size={22} /></div>
+        <h2 id="karu-verification-title">Verifikasi Karu</h2>
+        <p>Tinjau seluruh isi laporan sebelum memverifikasi. Data laporan hanya dapat dibaca di halaman ini.</p>
+        <div className="modal-reference"><span>ID laporan · {incident.room}</span><strong>{incident.id}</strong></div>
+        <div className="karu-report-review">
+          <section className="report-review-section">
+            <h3>01. Data Pasien</h3>
+            <dl className="report-review-grid">
+              <ReviewField label="Nama pasien" value={report.patient_name} />
+              <ReviewField label="Nomor rekam medis" value={report.medical_record_number} />
+              <ReviewField label="Umur" value={report.patient_age} />
+              <ReviewField label="Kelompok umur" value={report.age_group} />
+              <ReviewField label="Jenis kelamin" value={report.gender} />
+              <ReviewField label="Penanggung biaya" value={report.payer} />
+            </dl>
+          </section>
+          <section className="report-review-section">
+            <h3>02. Rincian Kejadian</h3>
+            <dl className="report-review-grid">
+              <ReviewField label="Tanggal insiden" value={formatPrintDate(report.incident_date)} />
+              <ReviewField label="Waktu insiden" value={report.incident_time.slice(0, 5)} />
+              <ReviewField label="Jenis insiden" value={incidentTypeLabels[report.incident_type] ?? report.incident_type} />
+              <ReviewField label="Insiden menyangkut" value={report.incident_concerns} />
+              <ReviewField label="Terkait pelayanan / pemeriksaan" value={report.related_service} wide />
+              <ReviewField label="Ringkasan insiden" value={report.incident_summary} wide />
+              <ReviewField label="Kronologi kejadian" value={report.chronology} wide />
+              <ReviewField label="Dampak terhadap pasien" value={impactLabels[report.impact] ?? report.impact} />
+              <ReviewField label="Probabilitas" value={probabilityLabels[report.probability] ?? report.probability} />
+              <ReviewField label="Grading risiko" value={incident.grade} />
+              <ReviewField label="Lokasi kejadian" value={report.incident_location} />
+              <ReviewField label="Departemen terkait" value={report.responsible_department} wide />
+            </dl>
+          </section>
+          <section className="report-review-section">
+            <h3>03. Tindakan dan Pencegahan</h3>
+            <dl className="report-review-grid">
+              <ReviewField label="Tindakan segera" value={report.immediate_action} wide />
+              <ReviewField label="Dilakukan oleh" value={report.action_taken_by} />
+              <ReviewField label="Pernah terjadi sebelumnya?" value={report.happened_before ? "Ya" : "Tidak"} />
+              <ReviewField label="Tindakan pencegahan sebelumnya" value={report.previous_prevention || "Tidak ada keterangan."} wide />
+            </dl>
+          </section>
+          <section className="report-review-section">
+            <h3>04. Identitas Pelapor dan Lampiran</h3>
+            <dl className="report-review-grid">
+              <ReviewField label="Nama pembuat laporan" value={report.reporter_name} />
+              <ReviewField label="Orang pertama yang melapor" value={report.first_reporter} />
+              <ReviewField label="Tanggal laporan" value={formatPrintDate(incident.reportedAt)} />
+              <ReviewField label="Lampiran" value={incident.attachmentPath?.split("/").pop() ?? "Tidak ada lampiran"} />
+            </dl>
+          </section>
+        </div>
+        {verified ? (
+          <>
+            <div className="verification-complete" role="status">
+              <strong>Verifikasi telah ditandatangani</strong>
+              <span>{incident.receiverName} · {formatPrintDate(incident.receivedAt)}</span>
+            </div>
+            {error && <p className="auth-error form-error" role="alert">{error}</p>}
+            <div className="modal-actions">
+              <button className="button button-secondary" type="button" onClick={onClose} disabled={submitting}>Tutup</button>
+              <button className="button button-primary" type="button" onClick={() => onPrint(incident)} disabled={submitting}>Cetak / Simpan PDF</button>
+            </div>
+          </>
+        ) : (
+          <form className="edit-report-form" onSubmit={onSubmit}>
+            <div className="form-grid">
+              <Field label="Nama Karu / penerima"><input required name="receiver_name" defaultValue={incident.receiverName ?? ""} placeholder="Nama Karu / koordinator" /></Field>
+              <Field label="Tanggal verifikasi"><input required name="received_at" type="date" defaultValue={incident.receivedAt ?? getJakartaDate()} /></Field>
+              <div className="field field-full">
+                <span className="field-label">Tanda tangan / paraf Karu</span>
+                <SignaturePad
+                  name="receiver_signature_data"
+                  helperText="Tanda tangan wajib diisi setelah memeriksa isi laporan."
+                  canvasRef={canvasRef}
+                />
+              </div>
+            </div>
+            {error && <p className="auth-error form-error" role="alert">{error}</p>}
+            <div className="modal-actions">
+              <button className="button button-secondary" type="button" onClick={onClose} disabled={submitting}>Batal</button>
+              <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? "Menyimpan..." : "Tandatangani & verifikasi"}</button>
+            </div>
+          </form>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function EditRequestDialog({
+  incident,
+  submitting,
+  error,
+  onClose,
+  onSubmit,
+}: {
+  incident: Incident;
+  submitting: boolean;
+  error: string;
+  onClose: () => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+}) {
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !submitting) onClose();
+    }}>
+      <section className="grade-modal report-edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-request-title">
+        <button className="icon-button modal-close" type="button" aria-label="Tutup" onClick={onClose} disabled={submitting}><Icon name="close" /></button>
+        <div className="modal-icon"><Icon name="report" size={22} /></div>
+        <h2 id="edit-request-title">Permohonan perubahan</h2>
+        <p>PMKP akan meninjau permohonan ini. Laporan tetap terkunci sampai PMKP menyetujuinya.</p>
+        <div className="modal-reference"><span>ID laporan · {incident.room}</span><strong>{incident.id}</strong></div>
+        <form className="edit-report-form" onSubmit={onSubmit}>
+          <fieldset className="edit-request-scope">
+            <legend>Bagian yang perlu diperbaiki <span>(pilih minimal satu)</span></legend>
+            <label><input type="checkbox" name="requested_fields" value="patient_data" defaultChecked={incident.editRequestStatus === "rejected" && incident.editRequestFields?.includes("patient_data")} /> Data pasien</label>
+            <label><input type="checkbox" name="requested_fields" value="incident_details" defaultChecked={incident.editRequestStatus === "rejected" && incident.editRequestFields?.includes("incident_details")} /> Rincian insiden dan tindakan</label>
+            <label><input type="checkbox" name="requested_fields" value="reporter_details" defaultChecked={incident.editRequestStatus === "rejected" && incident.editRequestFields?.includes("reporter_details")} /> Identitas pelapor dan tanggal laporan</label>
+            <label><input type="checkbox" name="requested_fields" value="attachments" defaultChecked={incident.editRequestStatus === "rejected" && incident.editRequestFields?.includes("attachments")} /> Lampiran</label>
+          </fieldset>
+          <Field label="Alasan permohonan">
+            <textarea required minLength={10} name="reason" rows={4} placeholder="Jelaskan kesalahan dan alasan perubahan." defaultValue={incident.editRequestStatus === "rejected" ? incident.editRequestReason ?? "" : ""} />
+          </Field>
+          <p className="field-hint">Jangan masukkan informasi pasien yang tidak diperlukan pada alasan permohonan.</p>
+          {incident.editRequestStatus === "rejected" && incident.editRequestDecisionNote && (
+            <p className="field-hint">Catatan penolakan PMKP: {incident.editRequestDecisionNote}</p>
+          )}
+          {error && <p className="auth-error form-error" role="alert">{error}</p>}
+          <div className="modal-actions">
+            <button className="button button-secondary" type="button" onClick={onClose} disabled={submitting}>Batal</button>
+            <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? "Mengirim..." : "Kirim ke PMKP"}</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
+
+function ReportCorrectionDialog({
   incident,
   unit,
-  supabase,
+  allowedFields,
   submitting,
   error,
   onClose,
@@ -2675,7 +3161,7 @@ function IncidentEditDialog({
 }: {
   incident: Incident;
   unit: string;
-  supabase: NonNullable<ReturnType<typeof createSupabaseBrowserClient>>;
+  allowedFields: string[];
   submitting: boolean;
   error: string;
   onClose: () => void;
@@ -2683,36 +3169,6 @@ function IncidentEditDialog({
 }) {
   const report = incident.report;
   const attachmentName = incident.attachmentPath?.split("/").pop();
-  const [receiverSignatureUrl, setReceiverSignatureUrl] = useState<string | null>(null);
-  const [signatureLoadError, setSignatureLoadError] = useState("");
-
-  useEffect(() => {
-    let active = true;
-    setReceiverSignatureUrl(null);
-    setSignatureLoadError("");
-    if (!incident.receiverSignaturePath) return () => { active = false; };
-
-    void supabase.storage
-      .from("ikp-attachments")
-      .createSignedUrl(incident.receiverSignaturePath, 600)
-      .then(({ data, error: signedUrlError }) => {
-        if (!active) return;
-        if (signedUrlError) {
-          setSignatureLoadError(`Tanda tangan penerima gagal dimuat: ${signedUrlError.message}`);
-          return;
-        }
-        setReceiverSignatureUrl(data.signedUrl);
-      })
-      .catch((loadError: unknown) => {
-        if (active) {
-          setSignatureLoadError(
-            `Tanda tangan penerima gagal dimuat: ${loadError instanceof Error ? loadError.message : "kesalahan jaringan."}`,
-          );
-        }
-      });
-
-    return () => { active = false; };
-  }, [incident.receiverSignaturePath, supabase]);
 
   return (
     <div className="modal-backdrop" onMouseDown={(event) => {
@@ -2721,11 +3177,12 @@ function IncidentEditDialog({
       <section className="grade-modal report-edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-report-title">
         <button className="icon-button modal-close" type="button" aria-label="Tutup" onClick={onClose} disabled={submitting}><Icon name="close" /></button>
         <div className="modal-icon"><Icon name="report" size={22} /></div>
-        <h2 id="edit-report-title">Edit laporan</h2>
-        <p>Laporan dapat dikoreksi sebelum verifikasi Karu. Setelah nama, tanggal, dan paraf Karu disimpan, laporan diteruskan ke PMKP dan dikunci dari perubahan akun unit.</p>
+        <h2 id="edit-report-title">Perbaiki laporan</h2>
+        <p>Permohonan perubahan ini telah disetujui PMKP. Setelah disimpan, laporan dikunci kembali dan harus diverifikasi ulang oleh Karu.</p>
         <form className="edit-report-form" onSubmit={onSubmit}>
           <div className="modal-reference"><span>ID laporan</span><strong>{incident.id}</strong></div>
           <FormSection number="01" title="Data pasien" description="Periksa dan koreksi data pasien terkait insiden.">
+            <fieldset className="correction-scope-lock" disabled={!allowedFields.includes("patient_data")}>
             <div className="form-grid">
               <Field label="Nama pasien"><input required name="patient_name" defaultValue={report.patient_name} /></Field>
               <Field label="Nomor rekam medis"><input required name="medical_record_number" defaultValue={report.medical_record_number} /></Field>
@@ -2735,8 +3192,10 @@ function IncidentEditDialog({
               <Field label="Jenis kelamin"><select required name="gender" defaultValue={report.gender}><option>Laki-laki</option><option>Perempuan</option></select></Field>
               <Field label="Penanggung biaya"><select required name="payer" defaultValue={report.payer}><option>BPJS</option><option>Pribadi</option><option>Asuransi swasta</option><option>Jamkesda</option><option>Perusahaan</option><option>Lainnya</option></select></Field>
             </div>
+            </fieldset>
           </FormSection>
           <FormSection number="02" title="Rincian kejadian" description="Koreksi waktu, kronologi, dan klasifikasi insiden.">
+            <fieldset className="correction-scope-lock" disabled={!allowedFields.includes("incident_details")}>
             <div className="form-grid">
               <Field label="Tanggal insiden"><input required name="incident_date" type="date" defaultValue={report.incident_date} /></Field>
               <Field label="Waktu insiden"><input required name="incident_time" type="time" defaultValue={report.incident_time.slice(0, 5)} /></Field>
@@ -2753,38 +3212,31 @@ function IncidentEditDialog({
               <Field label="Dilakukan oleh"><select required name="action_taken_by" defaultValue={report.action_taken_by}><option>Tim</option><option>Dokter</option><option>Perawat</option><option>Bidan</option><option>Petugas lainnya</option></select></Field>
               <Field label="Pernah terjadi sebelumnya?"><select required name="happened_before" defaultValue={report.happened_before ? "Ya" : "Tidak"}><option>Ya</option><option>Tidak</option></select></Field>
               <Field label="Tindakan pencegahan sebelumnya"><input name="previous_prevention" defaultValue={report.previous_prevention} /></Field>
-              <Field label="Tanggal melapor"><input required name="reported_at" type="date" defaultValue={report.reported_at.slice(0, 10)} /></Field>
             </div>
+            </fieldset>
           </FormSection>
           <FormSection number="03" title="Identitas pelapor & lampiran" description="Identitas unit dan file laporan.">
+            <fieldset className="correction-scope-lock" disabled={!allowedFields.includes("reporter_details")}>
             <div className="form-grid">
               <Field label="Nama pelapor"><input required name="reporter_name" defaultValue={report.reporter_name} /></Field>
               <Field label="Orang pertama yang melapor"><select required name="first_reporter" defaultValue={report.first_reporter}><option>Karyawan (dokter / perawat / lainnya)</option><option>Pasien</option><option>Keluarga / pendamping</option><option>Pengunjung</option><option>Lainnya</option></select></Field>
+              <Field label="Tanggal melapor"><input required name="reported_at" type="date" defaultValue={report.reported_at.slice(0, 10)} /></Field>
+            </div>
+            </fieldset>
+            <fieldset className="correction-scope-lock" disabled={!allowedFields.includes("attachments")}>
+            <div className="form-grid">
               <Field label="Lampiran saat ini" className="field-full">
                 <span className="field-hint">{attachmentName ? `Tersimpan: ${attachmentName}. File lama akan dipertahankan jika tidak memilih pengganti.` : "Belum ada lampiran."}</span>
                 <input name="attachment" type="file" accept="image/jpeg,image/png,application/pdf" />
                 <span className="field-hint">Pengganti opsional: JPG, PNG, atau PDF; maksimal 10 MB.</span>
               </Field>
             </div>
-          </FormSection>
-          <FormSection number="04" title="Verifikasi Karu" description="Isi nama, tanggal, dan paraf Karu setelah memeriksa laporan. Setelah disimpan, laporan diteruskan ke PMKP dan dikunci dari perubahan akun unit.">
-            <div className="form-grid">
-              <Field label="Nama penerima laporan"><input name="receiver_name" defaultValue={incident.receiverName ?? ""} placeholder="Nama Karu / koordinator" /></Field>
-              <Field label="Tanggal diterima"><input name="received_at" type="date" defaultValue={incident.receivedAt ?? ""} /></Field>
-              <Field label="Tanda tangan / paraf penerima" className="field-full">
-                <SignaturePad
-                  name="receiver_signature_data"
-                  helperText="Jika nama atau paraf diubah, gambarkan ulang tanda tangan penerima."
-                  existingSignatureUrl={receiverSignatureUrl}
-                />
-                {signatureLoadError && <span className="field-hint" role="alert">{signatureLoadError}</span>}
-              </Field>
-            </div>
+            </fieldset>
           </FormSection>
           {error && <p className="auth-error form-error" role="alert">{error}</p>}
           <div className="modal-actions">
             <button className="button button-secondary" type="button" onClick={onClose} disabled={submitting}>Batal</button>
-            <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? "Menyimpan..." : "Simpan perubahan"}</button>
+            <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? "Menyimpan..." : "Simpan koreksi"}</button>
           </div>
         </form>
       </section>
@@ -2816,13 +3268,14 @@ function reportStatusLabel(status: string): string {
   return labels[status] ?? status;
 }
 
-function mapIncidentRecord(row: IncidentReportRecord): Incident {
-  const canEdit =
+function mapIncidentRecord(row: IncidentReportRecord, editRequest: IncidentEditRequest | null = null): Incident {
+  const canVerifyKaru =
     row.status === "submitted" &&
-    !row.final_grade &&
     !row.verified_by &&
     !row.verified_at &&
-    !row.receiver_signature_path;
+    !row.receiver_signature_path &&
+    editRequest?.status !== "pending" &&
+    editRequest?.status !== "approved";
   const report: EditableReport = {
     reported_at: row.reported_at,
     patient_name: row.patient_name,
@@ -2864,7 +3317,12 @@ function mapIncidentRecord(row: IncidentReportRecord): Incident {
     incident: row.incident_summary,
     grade: row.final_grade ?? row.initial_grade ?? "BIRU",
     status: reportStatusLabel(row.status),
-    canEdit,
+    canVerifyKaru,
+    editRequestId: editRequest?.id ?? null,
+    editRequestStatus: editRequest?.status ?? null,
+    editRequestReason: editRequest?.reason ?? null,
+    editRequestFields: editRequest?.requested_fields ?? null,
+    editRequestDecisionNote: editRequest?.decision_note ?? null,
     attachmentPath: row.attachment_path,
     reporterSignaturePath: row.reporter_signature_path,
     receiverName: row.receiver_name,
