@@ -5,7 +5,7 @@ import type { FormEvent } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 type JsonRecord = Record<string, unknown>;
-type WorkspaceTab = "dashboard" | "incoming" | "all" | "archive" | "investigations" | "rca" | "triage" | "requests";
+type WorkspaceTab = "dashboard" | "incoming" | "all" | "archive" | "investigations" | "rca" | "triage" | "requests" | "transfers";
 type CountRow = { label: string; count: number };
 
 type HistoricalReport = {
@@ -29,6 +29,8 @@ type HistoricalReport = {
 
 type CurrentReport = JsonRecord & {
   id: string;
+  created_by: string | null;
+  current_owner_id: string | null;
   report_code: string;
   reported_at: string;
   patient_name: string;
@@ -83,6 +85,28 @@ type EditRequestAudit = {
   report_id: string;
   changed_by: string | null;
   changes: JsonRecord;
+  created_at: string;
+};
+
+type ReporterAccount = {
+  user_id: string;
+  email: string;
+  unit: string;
+};
+
+type ReportTransfer = {
+  id: string;
+  report_id: string;
+  from_unit: string;
+  from_owner_id: string | null;
+  from_email: string | null;
+  to_unit: string;
+  to_owner_id: string | null;
+  to_email: string | null;
+  reason: string;
+  transferred_by: string | null;
+  transferred_by_email: string | null;
+  previous_verification: JsonRecord;
   created_at: string;
 };
 
@@ -155,15 +179,14 @@ const fieldLabels: Record<string, string> = {
   timeline: "Kronologi investigasi",
 };
 
-const tabs: { key: WorkspaceTab; label: string }[] = [
-  { key: "dashboard", label: "Dashboard" },
+const managementTabs: { key: WorkspaceTab; label: string }[] = [
   { key: "incoming", label: "Laporan masuk" },
   { key: "all", label: "Semua laporan" },
-  { key: "archive", label: "Arsip Excel" },
-  { key: "investigations", label: "Investigasi sederhana" },
-  { key: "rca", label: "Tindak lanjut RCA" },
   { key: "triage", label: "Prioritas triase" },
   { key: "requests", label: "Permohonan edit" },
+  { key: "investigations", label: "Investigasi sederhana" },
+  { key: "rca", label: "Tindak lanjut RCA" },
+  { key: "transfers", label: "Riwayat alih laporan" },
 ];
 
 const editRequestFieldLabels: Record<string, string> = {
@@ -189,6 +212,12 @@ function auditStoragePaths(changes: unknown): string[] {
     const values = change as Record<string, unknown>;
     return [values.before, values.after].filter((path): path is string => typeof path === "string" && path.length > 0);
   });
+}
+
+function transferStoragePaths(verification: unknown): string[] {
+  if (!verification || typeof verification !== "object" || Array.isArray(verification)) return [];
+  const signaturePath = (verification as Record<string, unknown>).receiver_signature_path;
+  return typeof signaturePath === "string" && signaturePath.length > 0 ? [signaturePath] : [];
 }
 
 function labelFor(key: string): string {
@@ -221,6 +250,7 @@ function hasArchivedRcaFlag(data: JsonRecord): boolean {
 function visibleFields(record: JsonRecord): [string, unknown][] {
   const internalFields = new Set([
     "created_by",
+    "current_owner_id",
     "id",
     "reporter_signature_path",
     "receiver_signature_path",
@@ -252,6 +282,33 @@ function sourceUnit(report: HistoricalReport): string {
   const rawUnit = rawSourceValue(report.source_data, ["ruangan", "bangsal", "unit"]);
   return report.source_department || report.source_unit || report.owner_unit ||
     (rawUnit === null || rawUnit === undefined || rawUnit === "" ? "Unit tidak dipetakan" : String(rawUnit));
+}
+
+function dateYear(value: string | null | undefined): number | null {
+  const normalized = value?.trim();
+  if (!normalized) return null;
+
+  const isoDate = normalized.match(/^(\d{4})-\d{2}-\d{2}/);
+  if (isoDate) return Number(isoDate[1]);
+
+  const dayFirstDate = normalized.match(/^\d{1,2}[/-]\d{1,2}[/-](\d{4})(?:\s|T|$)/);
+  if (dayFirstDate) return Number(dayFirstDate[1]);
+
+  if (/^\d{4}$/.test(normalized)) return Number(normalized);
+
+  if (/^\d+(?:\.\d+)?$/.test(normalized)) {
+    const excelSerial = Number(normalized);
+    if (excelSerial > 0 && excelSerial < 100000) {
+      return new Date(Date.UTC(1899, 11, 30) + Math.floor(excelSerial) * 86400000).getUTCFullYear();
+    }
+  }
+
+  const parsedDate = new Date(normalized);
+  return Number.isNaN(parsedDate.getTime()) ? null : parsedDate.getFullYear();
+}
+
+function historicalReportYear(report: HistoricalReport): number | null {
+  return dateYear(report.source_incident_date) ?? dateYear(report.source_reported_at);
 }
 
 function reportGrade(report: CurrentReport, triage?: PmkpTriage): string {
@@ -364,16 +421,30 @@ function gradeGradient(rows: CountRow[]): string {
   return `conic-gradient(${segments.join(", ")})`;
 }
 
-export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }) {
+export default function PmkpWorkspace({
+  supabase,
+  section,
+  onSectionChange,
+}: {
+  supabase: SupabaseClient;
+  section: "dashboard" | "manage" | "archive";
+  onSectionChange: (section: "dashboard" | "manage" | "archive") => void;
+}) {
   const [historicalReports, setHistoricalReports] = useState<HistoricalReport[]>([]);
   const [currentReports, setCurrentReports] = useState<CurrentReport[]>([]);
   const [investigations, setInvestigations] = useState<CurrentInvestigation[]>([]);
   const [triageRecords, setTriageRecords] = useState<PmkpTriage[]>([]);
   const [editRequests, setEditRequests] = useState<EditRequest[]>([]);
   const [editRequestAudits, setEditRequestAudits] = useState<EditRequestAudit[]>([]);
+  const [reporterAccounts, setReporterAccounts] = useState<ReporterAccount[]>([]);
+  const [reportTransfers, setReportTransfers] = useState<ReportTransfer[]>([]);
   const [triagingReport, setTriagingReport] = useState<CurrentReport | null>(null);
-  const [tab, setTab] = useState<WorkspaceTab>("dashboard");
+  const [transferringReport, setTransferringReport] = useState<CurrentReport | null>(null);
+  const [tab, setTab] = useState<WorkspaceTab>(
+    section === "dashboard" ? "dashboard" : section === "archive" ? "archive" : "all",
+  );
   const [search, setSearch] = useState("");
+  const [archiveYear, setArchiveYear] = useState<number | "all">(() => new Date().getFullYear());
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [deleteError, setDeleteError] = useState("");
@@ -383,19 +454,47 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
   const [requestNotes, setRequestNotes] = useState<Record<string, string>>({});
   const [requestError, setRequestError] = useState("");
   const [requestNotice, setRequestNotice] = useState("");
+  const [transferError, setTransferError] = useState("");
+  const [transferNotice, setTransferNotice] = useState("");
+  const [transferring, setTransferring] = useState(false);
   const [realtimeStatus, setRealtimeStatus] = useState("Menghubungkan pembaruan langsung...");
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+
+  useEffect(() => {
+    setTab((current) => {
+      if (section === "dashboard") return "dashboard";
+      if (section === "archive") return "archive";
+      return current === "dashboard" || current === "archive" ? "all" : current;
+    });
+  }, [section]);
+
+  function selectTab(nextTab: WorkspaceTab) {
+    setTab(nextTab);
+    const nextSection = nextTab === "dashboard" ? "dashboard" : nextTab === "archive" ? "archive" : "manage";
+    if (nextSection !== section) onSectionChange(nextSection);
+  }
 
   const loadRecords = useCallback(async () => {
     setLoading(true);
     setLoadError("");
-    const [archiveResult, reportResult, investigationResult, triageResult, requestResult, auditResult] = await Promise.all([
+    const [
+      archiveResult,
+      reportResult,
+      investigationResult,
+      triageResult,
+      requestResult,
+      auditResult,
+      transferResult,
+      accountsResult,
+    ] = await Promise.all([
       supabase.from("historical_ikp_reports").select("*").order("source_row", { ascending: false }),
       supabase.from("incident_reports").select("*").order("reported_at", { ascending: false }),
       supabase.from("ikp_investigations").select("*").order("created_at", { ascending: false }),
       supabase.from("pmkp_report_triage").select("*").order("received_at", { ascending: false }),
       supabase.from("incident_edit_requests").select("*").order("created_at", { ascending: false }),
       supabase.from("incident_edit_request_audit").select("*").order("created_at", { ascending: false }),
+      supabase.from("incident_report_transfers").select("*").order("created_at", { ascending: false }),
+      supabase.rpc("list_pmkp_reporter_accounts"),
     ]);
 
     const triageErrorMessage = triageResult.error?.message.includes("pmkp_report_triage") &&
@@ -409,6 +508,8 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
       triageErrorMessage,
       requestResult.error && `Permohonan perubahan gagal dimuat: ${requestResult.error.message.includes("incident_edit_requests") ? `${requestResult.error.message}. Jalankan migrasi 202612170001_reporter_edit_requests.sql.` : requestResult.error.message}`,
       auditResult.error && `Jejak koreksi gagal dimuat: ${auditResult.error.message}`,
+      transferResult.error && `Riwayat alih laporan gagal dimuat: ${transferResult.error.message.includes("incident_report_transfers") ? `${transferResult.error.message}. Jalankan migrasi 202612190001_pmkp_report_transfers.sql.` : transferResult.error.message}`,
+      accountsResult.error && `Daftar akun tujuan gagal dimuat: ${accountsResult.error.message.includes("list_pmkp_reporter_accounts") ? `${accountsResult.error.message}. Jalankan migrasi 202612190001_pmkp_report_transfers.sql.` : accountsResult.error.message}`,
     ].filter((message): message is string => Boolean(message));
     setLoadError([...new Set(errors)].join(" "));
 
@@ -418,6 +519,8 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
     if (!triageResult.error) setTriageRecords((triageResult.data ?? []) as unknown as PmkpTriage[]);
     if (!requestResult.error) setEditRequests((requestResult.data ?? []) as unknown as EditRequest[]);
     if (!auditResult.error) setEditRequestAudits((auditResult.data ?? []) as unknown as EditRequestAudit[]);
+    if (!transferResult.error) setReportTransfers((transferResult.data ?? []) as unknown as ReportTransfer[]);
+    if (!accountsResult.error) setReporterAccounts((accountsResult.data ?? []) as unknown as ReporterAccount[]);
     if (!errors.length) setLastUpdated(new Date());
     setLoading(false);
   }, [supabase]);
@@ -425,7 +528,7 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
   async function handleDeleteReport(report: CurrentReport) {
     if (deletingReportId) return;
     const confirmed = window.confirm(
-      `Hapus permanen laporan ${report.report_code}? Laporan, data investigasi, keputusan triase, dan lampirannya akan dihapus dan tidak dapat dipulihkan.`,
+      `Hapus permanen laporan ${report.report_code}? Laporan, data investigasi, keputusan triase, riwayat alih, dan lampirannya akan dihapus dan tidak dapat dipulihkan.`,
     );
     if (!confirmed) return;
 
@@ -438,6 +541,15 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
       .eq("report_id", report.id);
     if (auditError) {
       setDeleteError(`Riwayat koreksi gagal diperiksa; laporan tidak dihapus: ${auditError.message}`);
+      setDeletingReportId(null);
+      return;
+    }
+    const { data: transferRows, error: transferHistoryError } = await supabase
+      .from("incident_report_transfers")
+      .select("previous_verification")
+      .eq("report_id", report.id);
+    if (transferHistoryError) {
+      setDeleteError(`Riwayat alih gagal diperiksa; laporan tidak dihapus: ${transferHistoryError.message}`);
       setDeletingReportId(null);
       return;
     }
@@ -460,6 +572,7 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
       report.reporter_signature_path,
       report.receiver_signature_path,
       ...(auditRows ?? []).flatMap((row) => auditStoragePaths(row.changes)),
+      ...(transferRows ?? []).flatMap((row) => transferStoragePaths(row.previous_verification)),
     ].filter((path): path is string => Boolean(path))));
     let cleanupWarning = "";
     if (filePaths.length) {
@@ -505,6 +618,38 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
     setReviewingRequestId(null);
   }
 
+  async function handleTransferReport(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!transferringReport || transferring) return;
+    const formData = new FormData(event.currentTarget);
+    const targetUserId = String(formData.get("target_user_id") ?? "");
+    const reason = String(formData.get("reason") ?? "").trim();
+    if (!targetUserId || reason.length < 10) {
+      setTransferError("Pilih akun pelapor tujuan dan isi alasan minimal 10 karakter.");
+      return;
+    }
+
+    setTransferring(true);
+    setTransferError("");
+    setTransferNotice("");
+    const { error } = await supabase.rpc("transfer_incident_report", {
+      p_report_id: transferringReport.id,
+      p_target_user_id: targetUserId,
+      p_reason: reason,
+    });
+    if (error) {
+      setTransferError(`Alih laporan gagal: ${error.message}`);
+      setTransferring(false);
+      return;
+    }
+
+    const reportCode = transferringReport.report_code;
+    setTransferringReport(null);
+    await loadRecords();
+    setTransferNotice(`Laporan ${reportCode} berhasil dialihkan. Verifikasi Karu tujuan diperlukan kembali.`);
+    setTransferring(false);
+  }
+
   useEffect(() => {
     void loadRecords();
   }, [loadRecords]);
@@ -522,6 +667,9 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
         void loadRecords();
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "incident_edit_requests" }, () => {
+        void loadRecords();
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "incident_report_transfers" }, () => {
         void loadRecords();
       })
       .subscribe((status) => {
@@ -561,7 +709,7 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
       investigationByReport.get(report.id)?.needs_further_investigation === true));
   const triageReports = currentReports.filter((report) =>
     isPriorityForTriage(report, investigationByReport.get(report.id), triageByReport.get(report.id)));
-  const rcaCount = historicalReports.filter((report) => hasArchivedRcaFlag(report.source_data)).length + rcaReports.length;
+  const rcaCount = rcaReports.length;
   const unitCounts = countBy(currentReports, (report) => report.room || "Unit tidak diketahui").slice(0, 8);
   const gradeOrder = ["MERAH", "KUNING", "HIJAU", "BIRU"];
   const gradeCounts = gradeOrder.map((grade) => ({
@@ -580,25 +728,40 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
   const countsByTab: Record<WorkspaceTab, number> = {
     dashboard: 0,
     incoming: incomingReports.length,
-    all: currentReports.length + historicalReports.length,
-    archive: historicalReports.length,
+    all: currentReports.length,
+    archive: historicalReports.length + currentReports.length,
     investigations: simpleInvestigations.length,
     rca: rcaCount,
     triage: triageReports.length,
     requests: editRequests.filter((request) => request.status === "pending").length,
+    transfers: reportTransfers.length,
   };
   const searched = search.trim().toLocaleLowerCase("id-ID");
+  const archiveYears = Array.from(new Set([
+    new Date().getFullYear(),
+    ...historicalReports
+      .map(historicalReportYear)
+      .filter((year): year is number => year !== null),
+    ...currentReports
+      .map((report) => dateYear(report.reported_at))
+      .filter((year): year is number => year !== null),
+  ])).sort((left, right) => right - left);
+  const inArchiveYear = (year: number | null) => archiveYear === "all" || year === archiveYear;
   const filteredHistorical = historicalReports.filter((report) => {
-    if (tab === "dashboard" || tab === "incoming" || tab === "investigations" || tab === "triage" || tab === "requests") return false;
-    if (tab === "all" && !search.trim()) return true;
-    if (tab === "rca" && !hasArchivedRcaFlag(report.source_data)) return false;
+    if (tab !== "archive") return false;
+    if (!inArchiveYear(historicalReportYear(report))) return false;
     const haystack = JSON.stringify([report, report.source_data]).toLocaleLowerCase("id-ID");
+    return !searched || haystack.includes(searched);
+  });
+  const filteredCurrentArchive = currentReports.filter((report) => {
+    if (tab !== "archive" || !inArchiveYear(dateYear(report.reported_at))) return false;
+    const haystack = JSON.stringify(report).toLocaleLowerCase("id-ID");
     return !searched || haystack.includes(searched);
   });
   const filteredCurrent = currentReports.filter((report) => {
     const investigation = investigationByReport.get(report.id);
     const triage = triageByReport.get(report.id);
-    if (tab === "dashboard" || tab === "archive" || tab === "requests") return false;
+    if (tab === "dashboard" || tab === "archive" || tab === "requests" || tab === "transfers") return false;
     if (tab === "incoming" && !isIncomingReport(report, triage)) return false;
     if (tab === "investigations" &&
         !((!predatesReport(triage?.updated_at, report) && triage?.investigation_type === "simple") ||
@@ -621,14 +784,38 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
     ].join(" ").toLocaleLowerCase("id-ID");
     return !searched || searchable.includes(searched);
   });
+  const filteredTransfers = reportTransfers.filter((transfer) => {
+    const report = currentReports.find((item) => item.id === transfer.report_id);
+    const searchable = [
+      transfer.from_unit,
+      transfer.from_email,
+      transfer.to_unit,
+      transfer.to_email,
+      transfer.reason,
+      report?.report_code,
+      report?.patient_name,
+    ].join(" ").toLocaleLowerCase("id-ID");
+    return !searched || searchable.includes(searched);
+  });
+  const workspaceSection = section;
 
   return (
     <div className="page-stack">
       <div className="page-heading-row">
         <div>
           <div className="eyebrow"><span className="eyebrow-line" /> AKSES KHUSUS PMKP</div>
-          <h1>Arsip &amp; tindak lanjut <span>IKP</span></h1>
-          <p className="page-lead">Tinjau laporan lintas unit, permohonan perubahan, dan tindak lanjut PMKP. Setiap koreksi yang disetujui tercatat dan harus diverifikasi ulang oleh Karu.</p>
+          <h1>
+            {section === "dashboard" ? <>Dashboard <span>PMKP</span></> :
+              section === "manage" ? <>Kelola laporan <span>IKP</span></> :
+                <>Arsip <span>IKP</span></>}
+          </h1>
+          <p className="page-lead">
+            {section === "dashboard"
+              ? "Ringkasan laporan, prioritas, dan pekerjaan PMKP lintas unit."
+              : section === "manage"
+                ? "Tinjau laporan, koreksi, triase, tindak lanjut, dan riwayat alih."
+                : "Telusuri laporan historis yang diimpor dari Excel."}
+          </p>
         </div>
         <button className="button button-secondary" onClick={() => void loadRecords()} disabled={loading}>
           {loading ? "Memuat..." : "Muat ulang"}
@@ -645,23 +832,27 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
       {deleteNotice && <p className="pmkp-delete-notice" role="status">{deleteNotice}</p>}
       {requestError && <p className="auth-error form-error" role="alert">{requestError}</p>}
       {requestNotice && <p className="pmkp-delete-notice" role="status">{requestNotice}</p>}
+      {transferError && <p className="auth-error form-error" role="alert">{transferError}</p>}
+      {transferNotice && <p className="pmkp-delete-notice" role="status">{transferNotice}</p>}
       <section className="panel pmkp-records-panel">
         <div className="pmkp-workspace-heading">
-          <div className="pmkp-tabs" role="tablist" aria-label="Menu ruang kerja PMKP">
-            {tabs.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                role="tab"
-                aria-selected={tab === item.key}
-                className={tab === item.key ? "pmkp-tab-active" : ""}
-                onClick={() => setTab(item.key)}
-              >
-                {item.label}
-                {item.key !== "dashboard" && <span className="pmkp-tab-count">{countsByTab[item.key]}</span>}
-              </button>
-            ))}
-          </div>
+          {workspaceSection === "manage" && (
+            <div className="pmkp-tabs" role="tablist" aria-label="Alur kelola laporan">
+              {managementTabs.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === item.key}
+                  className={tab === item.key ? "pmkp-tab-active" : ""}
+                  onClick={() => selectTab(item.key)}
+                >
+                  {item.label}
+                  <span className="pmkp-tab-count">{countsByTab[item.key]}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <div className="pmkp-refresh-meta">
             <span className={realtimeStatus.startsWith("Pembaruan langsung aktif") ? "pmkp-live-dot" : "pmkp-live-dot pmkp-live-off"} />
             <span>{realtimeStatus}</span>
@@ -672,25 +863,30 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
         {tab === "dashboard" && (
           <div className="pmkp-dashboard">
             <section className="pmkp-kpi-grid" aria-label="Ringkasan IKP">
-              <button type="button" className="pmkp-kpi-card" onClick={() => setTab("incoming")}>
+              <button type="button" className="pmkp-kpi-card" onClick={() => selectTab("incoming")}>
                 <span>Laporan masuk</span><strong>{incomingReports.length}</strong><small>Terverifikasi Karu · menunggu triase PMKP</small>
               </button>
-              <button type="button" className="pmkp-kpi-card" onClick={() => setTab("all")}>
+              <button type="button" className="pmkp-kpi-card" onClick={() => selectTab("all")}>
                 <span>Laporan baru seluruh unit</span><strong>{currentReports.length}</strong><small>Arsip historis: {historicalReports.length}</small>
               </button>
-              <button type="button" className="pmkp-kpi-card" onClick={() => setTab("investigations")}>
+              <button type="button" className="pmkp-kpi-card" onClick={() => selectTab("investigations")}>
                 <span>Investigasi sederhana</span><strong>{simpleInvestigations.length}</strong><small>Ditandai tidak perlu investigasi lanjut</small>
               </button>
-              <button type="button" className="pmkp-kpi-card pmkp-kpi-alert" onClick={() => setTab("rca")}>
+              <button type="button" className="pmkp-kpi-card pmkp-kpi-alert" onClick={() => selectTab("rca")}>
                 <span>Perlu tindak lanjut RCA</span><strong>{rcaCount}</strong><small>Berdasarkan penanda investigasi</small>
               </button>
-              <button type="button" className="pmkp-kpi-card pmkp-kpi-triage" onClick={() => setTab("triage")}>
+              <button type="button" className="pmkp-kpi-card pmkp-kpi-triage" onClick={() => selectTab("triage")}>
                 <span>Prioritas triase</span><strong>{triageReports.length}</strong><small>Sentinel/merah, belum ditetapkan</small>
               </button>
-              <button type="button" className="pmkp-kpi-card" onClick={() => setTab("requests")}>
+              <button type="button" className="pmkp-kpi-card" onClick={() => selectTab("requests")}>
                 <span>Permohonan perubahan</span>
                 <strong>{countsByTab.requests}</strong>
                 <small>Menunggu keputusan PMKP</small>
+              </button>
+              <button type="button" className="pmkp-kpi-card" onClick={() => selectTab("transfers")}>
+                <span>Riwayat alih laporan</span>
+                <strong>{countsByTab.transfers}</strong>
+                <small>Transfer tercatat dan dapat ditelusuri</small>
               </button>
             </section>
 
@@ -749,14 +945,14 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
             <section className="pmkp-incoming-panel">
               <div className="pmkp-chart-title">
                 <div><h3>Laporan terbaru yang menunggu tinjauan</h3><p>Sudah ditandatangani Karu dan menunggu triase PMKP</p></div>
-                <button type="button" className="text-link" onClick={() => setTab("incoming")}>Lihat semua ({incomingReports.length})</button>
+                <button type="button" className="text-link" onClick={() => selectTab("incoming")}>Lihat semua ({incomingReports.length})</button>
               </div>
               {incomingReports.length ? incomingReports.slice(0, 5).map((report) => (
                 <button
                   type="button"
                   className="pmkp-incoming-row"
                   key={report.id}
-                  onClick={() => { setTab("incoming"); setSearch(report.report_code); }}
+                  onClick={() => { selectTab("incoming"); setSearch(report.report_code); }}
                 >
                   <span><strong>{report.report_code}</strong><small>{report.patient_name} · {report.room}</small></span>
                   <span><b>{reportGrade(report, triageByReport.get(report.id))}</b><small>{report.reported_at?.slice(0, 10)}</small></span>
@@ -848,15 +1044,90 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
           </>
         )}
 
-        {tab !== "dashboard" && tab !== "requests" && (
+        {tab === "transfers" && (
+          <>
+            <div className="filter-toolbar pmkp-filter-toolbar">
+              <div className="search-field"><input aria-label="Cari riwayat alih laporan" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Cari nomor laporan, unit, akun, atau alasan..." /></div>
+              <span className="data-count">{filteredTransfers.length} transfer</span>
+            </div>
+            {loading ? <div className="empty-state">Memuat riwayat alih laporan...</div> : null}
+            {!loading && filteredTransfers.length === 0 && (
+              <div className="empty-state">{loadError ? "Riwayat alih belum dapat dimuat sampai migrasi dan akses Supabase diperiksa." : "Belum ada laporan yang dialihkan."}</div>
+            )}
+            {!loading && filteredTransfers.map((transfer) => {
+              const report = currentReports.find((item) => item.id === transfer.report_id);
+              const priorVerificationDetails = Object.fromEntries(
+                Object.entries(transfer.previous_verification)
+                  .filter(([key]) => key !== "receiver_signature_path" && key !== "verified_by"),
+              );
+              return (
+                <article className="pmkp-record" key={transfer.id}>
+                  <div className="pmkp-record-summary">
+                    <div className="pmkp-record-main">
+                      <span className="pmkp-record-kind">ALIH LAPORAN · {new Date(transfer.created_at).toLocaleString("id-ID")}</span>
+                      <h3>{report?.report_code ?? transfer.report_id}</h3>
+                      <p>{report?.patient_name ? `${report.patient_name} · ` : ""}{transfer.from_unit} → {transfer.to_unit}</p>
+                      <p>{transfer.from_email ?? "Akun asal tidak tersedia"} → {transfer.to_email ?? "Akun tujuan tidak tersedia"}</p>
+                      <p>Dialihkan oleh {transfer.transferred_by_email ?? "akun PMKP"}</p>
+                    </div>
+                    <div className="pmkp-record-badges"><span>Perlu verifikasi Karu tujuan</span></div>
+                  </div>
+                  <div className="pmkp-edit-request-detail">
+                    <p><strong>Alasan alih:</strong> {transfer.reason}</p>
+                    {Object.values(transfer.previous_verification).some((value) => value !== null) && (
+                      <details className="pmkp-record-details">
+                        <summary>Lihat data verifikasi sebelum alih</summary>
+                        <DetailFields data={priorVerificationDetails} />
+                      </details>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </>
+        )}
+
+        {tab !== "dashboard" && tab !== "requests" && tab !== "transfers" && (
         <>
           <div className="filter-toolbar pmkp-filter-toolbar">
-            <div className="search-field"><input aria-label="Cari data PMKP" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Cari nama, nomor laporan, bangsal, atau insiden..." /></div>
-            <span className="data-count">{filteredHistorical.length + filteredCurrent.length} data</span>
+            {tab === "archive" && (
+              <select
+                aria-label="Filter tahun arsip"
+                value={archiveYear === "all" ? "all" : String(archiveYear)}
+                onChange={(event) => setArchiveYear(event.target.value === "all" ? "all" : Number(event.target.value))}
+              >
+                <option value="all">Semua tahun</option>
+                {archiveYears.map((year) => <option key={year} value={year}>{year}{year === new Date().getFullYear() ? " · Tahun ini" : ""}</option>)}
+              </select>
+            )}
+            <div className="search-field">
+              <input
+                aria-label={tab === "archive" ? "Cari arsip" : "Cari data PMKP"}
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder={tab === "archive" ? "Cari nama, nomor laporan, unit, atau insiden..." : "Cari nama, nomor laporan, bangsal, atau insiden..."}
+              />
+            </div>
+            <span className="data-count">
+              {tab === "archive"
+                ? filteredHistorical.length + filteredCurrentArchive.length
+                : filteredHistorical.length + filteredCurrent.length} data
+            </span>
           </div>
+          {tab === "archive" && (
+            <p className="pmkp-archive-live-note">
+              {archiveYear === "all"
+                ? "Laporan baru semua tahun diperbarui langsung. Arsip Excel historis juga ditampilkan."
+                : archiveYear === new Date().getFullYear()
+                  ? `Laporan baru tahun ${archiveYear} diperbarui langsung. Arsip Excel tetap tersedia melalui filter tahun.`
+                  : `Menampilkan laporan baru dan arsip Excel tahun ${archiveYear}. Data baru diperbarui langsung.`}
+            </p>
+          )}
 
         {loading ? <div className="empty-state">Memuat data arsip, laporan, dan investigasi...</div> : null}
-        {!loading && filteredHistorical.length + filteredCurrent.length === 0 && (
+        {!loading && (tab === "archive"
+          ? filteredHistorical.length + filteredCurrentArchive.length === 0
+          : filteredHistorical.length + filteredCurrent.length === 0) && (
           <div className="empty-state">{loadError ? "Data tidak dapat ditampilkan sampai akses Supabase diperiksa." : "Tidak ada data yang cocok dengan pilihan atau pencarian."}</div>
         )}
 
@@ -902,6 +1173,31 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
           );
         })}
 
+        {!loading && filteredCurrentArchive.map((report) => {
+          const investigation = investigationByReport.get(report.id);
+          const triage = triageByReport.get(report.id);
+          return (
+            <article className="pmkp-record" key={`current-archive-${report.id}`}>
+              <div className="pmkp-record-summary">
+                <div className="pmkp-record-main">
+                  <span className="pmkp-record-kind">LAPORAN TAHUN BERJALAN · {report.status}</span>
+                  <h3>{report.patient_name || "Nama pasien tidak tersedia"}</h3>
+                  <p>{report.report_code} · {report.room} · {report.reported_at.slice(0, 10)}</p>
+                  <p className="pmkp-record-incident">{report.incident_summary}</p>
+                </div>
+                <div className="pmkp-record-badges">
+                  <span>{reportGrade(report, triage)}</span>
+                  <span>{reportWorkflowLabel(report, investigation, triage)}</span>
+                </div>
+              </div>
+              <details className="pmkp-record-details">
+                <summary>Lihat detail laporan</summary>
+                <DetailFields data={report} />
+              </details>
+            </article>
+          );
+        })}
+
         {!loading && filteredCurrent.map((report) => {
           const investigation = investigationByReport.get(report.id);
           const triage = triageByReport.get(report.id);
@@ -924,6 +1220,13 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
               </div>
               <button type="button" className="button button-secondary pmkp-triage-button" onClick={() => setTriagingReport(report)}>
                 {triage ? "Perbarui keputusan triase" : "Terima &amp; lakukan triase"}
+              </button>
+              <button
+                type="button"
+                className="button button-secondary pmkp-transfer-button"
+                onClick={() => { setTransferError(""); setTransferringReport(report); }}
+              >
+                Alih unit/akun
               </button>
               <button
                 type="button"
@@ -957,6 +1260,18 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
                     <DetailFields data={investigation} />
                   </>
                 ) : <p className="pmkp-no-investigation">Belum ada lembar investigasi yang tersimpan.</p>}
+                {reportTransfers.some((transfer) => transfer.report_id === report.id) && (
+                  <>
+                    <h4>Riwayat alih laporan</h4>
+                    {reportTransfers.filter((transfer) => transfer.report_id === report.id).map((transfer) => (
+                      <div className="pmkp-transfer-history-row" key={transfer.id}>
+                        <strong>{transfer.from_unit} → {transfer.to_unit}</strong>
+                        <span>{transfer.from_email ?? "Akun asal"} → {transfer.to_email ?? "Akun tujuan"}</span>
+                        <small>{new Date(transfer.created_at).toLocaleString("id-ID")} · oleh {transfer.transferred_by_email ?? "akun PMKP"} · {transfer.reason}</small>
+                      </div>
+                    ))}
+                  </>
+                )}
               </details>
             </article>
           );
@@ -976,6 +1291,48 @@ export default function PmkpWorkspace({ supabase }: { supabase: SupabaseClient }
             await loadRecords();
           }}
         />
+      )}
+      {transferringReport && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !transferring) setTransferringReport(null);
+        }}>
+          <section className="grade-modal report-edit-modal pmkp-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="pmkp-transfer-title">
+            <button className="icon-button modal-close" type="button" aria-label="Tutup" onClick={() => setTransferringReport(null)} disabled={transferring}>×</button>
+            <div className="modal-icon">↗</div>
+            <h2 id="pmkp-transfer-title">Alih laporan</h2>
+            <p>Laporan tetap memakai nomor dan riwayat yang sama. Tanda verifikasi Karu sebelumnya akan dicatat lalu dikosongkan agar Karu unit tujuan memverifikasi ulang.</p>
+            <div className="modal-reference">
+              <span>{transferringReport.report_code} · {transferringReport.room}</span>
+              <strong>{transferringReport.patient_name}</strong>
+            </div>
+            <form className="pmkp-transfer-form" onSubmit={(event) => void handleTransferReport(event)}>
+              <label className="field">
+                <span className="field-label">Akun pelapor/unit tujuan</span>
+                <select required name="target_user_id" defaultValue="">
+                  <option value="" disabled>Pilih akun tujuan</option>
+                  {reporterAccounts
+                    .filter((account) => account.user_id !== (
+                      transferringReport.current_owner_id ?? transferringReport.created_by ?? ""
+                    ))
+                    .map((account) => (
+                      <option key={account.user_id} value={account.user_id}>{account.unit} · {account.email}</option>
+                    ))}
+                </select>
+                {!reporterAccounts.length && <small className="field-hint">Daftar akun belum tersedia. Pastikan migrasi alih laporan sudah dijalankan.</small>}
+              </label>
+              <label className="field">
+                <span className="field-label">Alasan alih</span>
+                <textarea required minLength={10} name="reason" rows={3} placeholder="Jelaskan mengapa laporan perlu dialihkan (minimal 10 karakter)." />
+              </label>
+              {transferError && <p className="auth-error form-error" role="alert">{transferError}</p>}
+              <p className="pmkp-transfer-warning">Data laporan, investigasi, dan triase tetap terhubung. Unit tujuan perlu memverifikasi ulang laporan.</p>
+              <div className="modal-actions">
+                <button type="button" className="button button-secondary" onClick={() => setTransferringReport(null)} disabled={transferring}>Batal</button>
+                <button type="submit" className="button button-primary" disabled={transferring || !reporterAccounts.length}>{transferring ? "Mengalihkan..." : "Konfirmasi alih"}</button>
+              </div>
+            </form>
+          </section>
+        </div>
       )}
     </div>
   );

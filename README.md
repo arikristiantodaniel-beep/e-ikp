@@ -50,8 +50,12 @@ Buka `http://localhost:3000`.
 
    Ambil `service_role`/secret key dari pengaturan API Supabase. `SUPABASE_SERVICE_ROLE_KEY` hanya untuk importer/provisioning lokal; `GROQ_API_KEY` dipakai oleh endpoint server. Keduanya **tidak boleh** memakai awalan `NEXT_PUBLIC_`, masuk ke GitHub, atau chat.
 12. Jalankan `npm run provision:test-users` hanya bila perlu membuat akun uji Pelapor untuk setiap unit. Username akun adalah nama unit; password sama untuk semua akun uji.
-13. Setelah migration lain yang dipakai project diterapkan, jalankan `supabase/migrations/202612170001_reporter_edit_requests.sql` paling akhir. Migration ini membuat permohonan koreksi, persetujuan PMKP, audit perubahan, dan aturan RLS verifikasi/koreksi.
-14. Login dengan akun unit yang dipilih. Buat hanya laporan sintetis saat menguji penyimpanan, pembacaan, investigasi, dan lampiran.
+13. Setelah migration lain yang dipakai project diterapkan, jalankan `supabase/migrations/202612170001_reporter_edit_requests.sql`. Migration ini membuat permohonan koreksi, persetujuan PMKP, audit perubahan, dan aturan RLS verifikasi/koreksi.
+14. Jalankan `supabase/migrations/202612190001_pmkp_report_transfers.sql` setelah migration permohonan koreksi. Migration ini menambahkan pemilik laporan saat ini, alih akun/unit oleh PMKP, audit transfer, akses akun tujuan, dan kewajiban verifikasi Karu tujuan.
+15. Jalankan `supabase/migrations/202612190002_incident_report_department_options.sql` agar opsi departemen tambahan dapat disimpan permanen dan digunakan bersama. Pilihan awal mencakup Farmasi; departemen yang ditambahkan dari formulir disimpan di Supabase. RLS membatasi pembacaan/penambahan untuk akun yang sudah memiliki profil.
+16. Jika policy permohonan perubahan mengalami rekursi RLS, jalankan `supabase/migrations/202612190003_fix_incident_edit_request_rls_recursion.sql`. Index unik tetap mencegah lebih dari satu permohonan terbuka per laporan.
+17. Jika koreksi yang disetujui PMKP gagal disimpan karena policy RLS, jalankan `supabase/migrations/202612190004_fix_incident_report_correction_rls.sql`. Policy menerima status permohonan `approved` maupun `completed` saat validasi; trigger tetap mensyaratkan persetujuan PMKP.
+18. Login dengan akun unit yang dipilih. Buat hanya laporan sintetis saat menguji penyimpanan, pembacaan, investigasi, transfer, dan lampiran.
 
 Jalankan ulang `npm run dev` setelah mengubah environment. Di Vercel, atur `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`, dan `GROQ_API_KEY` (server-only); `GROQ_MODEL` opsional. Setelah menambahkan atau mengganti environment, redeploy.
 
@@ -65,7 +69,7 @@ Jalankan ulang `npm run dev` setelah mengubah environment. Di Vercel, atur `NEXT
 - Publishable key memang dipakai browser; perlindungan data bergantung pada RLS. Jangan menonaktifkan RLS atau membuat policy terbuka seperti `using (true)`.
 - Jangan pernah menaruh `service_role`/secret key dalam browser, variabel `NEXT_PUBLIC_*`, GitHub, atau deployment frontend.
 - Lampiran disimpan pada bucket privat dan aksesnya dibatasi ke folder UID pengguna. Tabel menyimpan object path, bukan URL publik.
-- Kebijakan membatasi Pelapor untuk membuat dan membaca laporannya sendiri. Setelah dikirim, Pelapor hanya dapat mengisi verifikasi Karu atau mengajukan permohonan perubahan; koreksi isi laporan hanya terbuka setelah disetujui PMKP dan perubahan dicatat dalam audit. Koreksi menghapus verifikasi Karu sebelumnya sehingga laporan wajib diverifikasi ulang. Akun unit juga dapat membaca laporan Biru/Hijau dalam unitnya untuk investigasi.
+- Kebijakan membatasi Pelapor untuk membuat dan membaca laporan yang saat ini ditugaskan kepadanya. PMKP dapat mengalihkan laporan tanpa mengganti pembuat awal atau nomor laporan; transfer dicatat dalam audit, akses akun tujuan dibatasi oleh unitnya, dan verifikasi Karu harus dilakukan ulang. Setelah dikirim, Pelapor hanya dapat mengisi verifikasi Karu atau mengajukan permohonan perubahan; koreksi isi laporan hanya terbuka setelah disetujui PMKP dan perubahan dicatat dalam audit. Akun unit juga dapat membaca laporan Biru/Hijau dalam unitnya untuk investigasi.
 - Arsip historis Excel tetap berisi data pasien sensitif. Baris dengan unit yang tidak cocok persis tidak terlihat oleh akun unit; siapkan akun PMKP berwenang sebelum memberikan akses arsip tersebut melalui aplikasi.
 
 ## Skrip

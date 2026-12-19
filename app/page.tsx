@@ -9,7 +9,9 @@ import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import PmkpWorkspace from "./PmkpWorkspace";
 
 type PageKey = "home" | "report" | "investigation" | "quality" | "pmkp";
+type PmkpSection = "dashboard" | "manage" | "archive";
 type Grade = "BIRU" | "HIJAU" | "KUNING" | "MERAH";
+const REPORT_DEPARTMENT_DEFAULTS = [...HOSPITAL_UNITS, "Farmasi"];
 
 type Incident = {
   databaseId: string;
@@ -130,6 +132,12 @@ const pageTitles: Record<PageKey, string> = {
   pmkp: "Ruang PMKP",
 };
 
+const pmkpSectionTitles: Record<PmkpSection, string> = {
+  dashboard: "Dashboard PMKP",
+  manage: "Kelola laporan IKP",
+  archive: "Arsip IKP",
+};
+
 const ikpProbabilityLabels: Record<number, string> = {
   1: "Sangat jarang",
   2: "Jarang",
@@ -214,6 +222,311 @@ function Field({
       {children}
       {hint && <span className="field-hint">{hint}</span>}
     </label>
+  );
+}
+
+function IndonesianDateInput({
+  name,
+  value,
+  defaultValue,
+  onChange,
+  required = false,
+}: {
+  name?: string;
+  value?: string;
+  defaultValue?: string;
+  onChange?: (value: string) => void;
+  required?: boolean;
+}) {
+  return (
+    <input
+      type="date"
+      lang="id-ID"
+      aria-label={name ? `Tanggal ${name}` : "Tanggal"}
+      name={name}
+      {...(value !== undefined ? { value } : { defaultValue })}
+      required={required}
+      onChange={(event) => onChange?.(event.target.value)}
+    />
+  );
+}
+
+type TimeParts = { hour: string; minute: string };
+
+function parseTimeParts(value: string): TimeParts {
+  const match = value.match(/^(\d{1,2}):(\d{2})/);
+  return match ? { hour: match[1].padStart(2, "0"), minute: match[2] } : { hour: "", minute: "" };
+}
+
+function composeTimeValue(parts: TimeParts): string {
+  if (!/^\d{1,2}$/.test(parts.hour) || !/^\d{1,2}$/.test(parts.minute)) return "";
+  const hour = Number(parts.hour);
+  const minute = Number(parts.minute);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return "";
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function IndonesianTimeInput({
+  name,
+  value,
+  defaultValue,
+  onChange,
+  required = false,
+}: {
+  name?: string;
+  value?: string;
+  defaultValue?: string;
+  onChange?: (value: string) => void;
+  required?: boolean;
+}) {
+  const initialValue = value ?? defaultValue ?? "";
+  const [parts, setParts] = useState<TimeParts>(() => parseTimeParts(initialValue));
+  const lastEmittedValue = useRef(initialValue);
+  const inputs = useRef<{ hour: HTMLInputElement | null; minute: HTMLInputElement | null }>({ hour: null, minute: null });
+
+  useEffect(() => {
+    if (value !== undefined && value !== lastEmittedValue.current) {
+      setParts(parseTimeParts(value));
+      lastEmittedValue.current = value;
+    }
+  }, [value]);
+
+  function updatePart(part: keyof TimeParts, rawValue: string) {
+    if (!/^\d*$/.test(rawValue)) return;
+    const digits = rawValue.slice(0, 2);
+    const nextParts = { ...parts, [part]: digits };
+    setParts(nextParts);
+    const timeValue = composeTimeValue(nextParts);
+    const complete = Boolean(nextParts.hour && nextParts.minute);
+    const validityMessage = complete && !timeValue ? "Masukkan jam 00–23 dan menit 00–59 dalam format 24 jam." : "";
+    Object.values(inputs.current).forEach((input) => input?.setCustomValidity(validityMessage));
+    if (timeValue) {
+      lastEmittedValue.current = timeValue;
+      onChange?.(timeValue);
+    } else {
+      lastEmittedValue.current = "";
+      onChange?.("");
+    }
+  }
+
+  return (
+    <>
+      <div className="localized-time-input">
+        <div className="localized-time-part"><span>Jam</span><input ref={(element) => { inputs.current.hour = element; }} aria-label="Jam kejadian, jam (24 jam)" inputMode="numeric" placeholder="HH" maxLength={2} value={parts.hour} required={required} onChange={(event) => updatePart("hour", event.target.value)} /></div>
+        <span className="localized-time-separator" aria-hidden="true">:</span>
+        <div className="localized-time-part"><span>Menit</span><input ref={(element) => { inputs.current.minute = element; }} aria-label="Jam kejadian, menit" inputMode="numeric" placeholder="MM" maxLength={2} value={parts.minute} required={required} onChange={(event) => updatePart("minute", event.target.value)} /></div>
+        <span className="localized-time-zone">WIB · 24 jam</span>
+      </div>
+      {name && <input type="hidden" name={name} value={composeTimeValue(parts)} />}
+    </>
+  );
+}
+
+function parsePatientAge(value: string): { years: string; months: string; days: string } {
+  const years = value.match(/(\d+)\s*(?:tahun|thn|th|years?)/i)?.[1];
+  const months = value.match(/(\d+)\s*(?:bulan|bln|months?)/i)?.[1];
+  const days = value.match(/(\d+)\s*(?:hari|hr|days?)/i)?.[1];
+  if (years || months || days) return { years: years ?? "0", months: months ?? "0", days: days ?? "0" };
+  const plainYears = value.trim().match(/^\d+$/)?.[0];
+  return plainYears ? { years: plainYears, months: "0", days: "0" } : { years: "", months: "", days: "" };
+}
+
+function PatientAgeFields({ initialAge = "" }: { initialAge?: string }) {
+  const [age, setAge] = useState(() => parsePatientAge(initialAge));
+  useEffect(() => setAge(parsePatientAge(initialAge)), [initialAge]);
+
+  const complete = Boolean(age.years && age.months && age.days);
+  const years = Number(age.years);
+  const months = Number(age.months);
+  const days = Number(age.days);
+  const valid = complete && Number.isInteger(years) && Number.isInteger(months) && Number.isInteger(days) &&
+    years >= 0 && years <= 130 && months >= 0 && months <= 11 && days >= 0 && days <= 30;
+  const ageInMonths = valid ? years * 12 + months + days / (365.2425 / 12) : 0;
+  const ageGroup = !valid
+    ? ""
+    : ageInMonths <= 1
+      ? "0–1 bulan"
+      : ageInMonths <= 12
+        ? ">1 bulan–1 tahun"
+        : ageInMonths <= 60
+          ? ">1–5 tahun"
+          : ageInMonths <= 180
+            ? ">5–15 tahun"
+            : ageInMonths <= 360
+              ? ">15–30 tahun"
+              : ageInMonths <= 780
+                ? ">30–65 tahun"
+                : ">65 tahun";
+  const ageText = valid
+    ? [
+        years > 0 ? `${years} tahun` : "",
+        months > 0 ? `${months} bulan` : "",
+        days > 0 ? `${days} hari` : "",
+      ].filter(Boolean).join(", ") || "0 hari"
+    : "";
+
+  function updateAge(part: keyof typeof age, value: string) {
+    if (!/^\d*$/.test(value)) return;
+    setAge((current) => ({ ...current, [part]: value.slice(0, part === "years" ? 3 : 2) }));
+  }
+
+  return (
+    <>
+      <div className="field">
+        <span className="field-label">Umur pasien</span>
+        <div className="patient-age-inputs">
+          <div className="patient-age-part"><span>Tahun</span><input type="number" inputMode="numeric" min={0} max={130} step={1} required aria-label="Umur pasien, tahun" value={age.years} onChange={(event) => updateAge("years", event.target.value)} /></div>
+          <div className="patient-age-part"><span>Bulan</span><input type="number" inputMode="numeric" min={0} max={11} step={1} required aria-label="Umur pasien, bulan" value={age.months} onChange={(event) => updateAge("months", event.target.value)} /></div>
+          <div className="patient-age-part"><span>Hari</span><input type="number" inputMode="numeric" min={0} max={30} step={1} required aria-label="Umur pasien, hari" value={age.days} onChange={(event) => updateAge("days", event.target.value)} /></div>
+        </div>
+      </div>
+      <input type="hidden" name="patient_age" value={ageText} />
+      <input type="hidden" name="age_group" value={ageGroup} />
+      <div className="field">
+        <span className="field-label">Kelompok umur</span>
+        <div className="patient-age-group" role="status" aria-live="polite">{ageGroup || "Otomatis setelah umur diisi"}</div>
+      </div>
+    </>
+  );
+}
+
+function uniqueDepartmentOptions(options: string[]): string[] {
+  const seen = new Set<string>();
+  return options.filter((option) => {
+    const normalized = option.trim().toLocaleLowerCase("id-ID");
+    if (!normalized || seen.has(normalized)) return false;
+    seen.add(normalized);
+    return true;
+  });
+}
+
+const ACTION_TAKEN_BY_OPTIONS = ["Tim", "Dokter", "Perawat", "Bidan", "Petugas lainnya"] as const;
+type ActionTakenByOption = (typeof ACTION_TAKEN_BY_OPTIONS)[number];
+
+function parseActionTakenBy(value: string): { selected: ActionTakenByOption[]; teamDetails: string } {
+  const teamMatch = value.match(/(?:^|[,;]\s*)Tim(?:\s*\(([^)]*)\))?(?=$|[,;])/i);
+  const withoutTeam = value.replace(/(?:^|[,;]\s*)Tim(?:\s*\([^)]*\))?(?=$|[,;])/i, "");
+  const existingOptions = withoutTeam.split(/[,;]\s*/).map((item) => item.trim().toLocaleLowerCase("id-ID"));
+  return {
+    selected: ACTION_TAKEN_BY_OPTIONS.filter((option) =>
+      option === "Tim" ? Boolean(teamMatch) : existingOptions.includes(option.toLocaleLowerCase("id-ID")),
+    ),
+    teamDetails: teamMatch?.[1]?.trim() ?? "",
+  };
+}
+
+function ActionTakenByFields({ initialValue = "" }: { initialValue?: string }) {
+  const [selection, setSelection] = useState(() => parseActionTakenBy(initialValue));
+  useEffect(() => setSelection(parseActionTakenBy(initialValue)), [initialValue]);
+
+  const serializedValue = selection.selected
+    .map((option) => option === "Tim" && selection.teamDetails.trim()
+      ? `Tim (${selection.teamDetails.trim()})`
+      : option)
+    .join(", ");
+
+  function toggleOption(option: ActionTakenByOption) {
+    setSelection((current) => ({
+      ...current,
+      selected: current.selected.includes(option)
+        ? current.selected.filter((selected) => selected !== option)
+        : [...current.selected, option],
+    }));
+  }
+
+  return (
+    <>
+      <div className="action-taken-by-options" role="group" aria-label="Pilih satu atau beberapa pelaksana tindakan">
+        {ACTION_TAKEN_BY_OPTIONS.map((option) => (
+          <label className="action-taken-by-option" key={option}>
+            <input
+              type="checkbox"
+              name="action_taken_by_options"
+              value={option}
+              checked={selection.selected.includes(option)}
+              onChange={() => toggleOption(option)}
+            />
+            <span>{option}</span>
+          </label>
+        ))}
+      </div>
+      {selection.selected.includes("Tim") && (
+        <div className="action-taken-by-team">
+          <label htmlFor="action-taken-by-team-details">Nama anggota tim (opsional)</label>
+          <input
+            id="action-taken-by-team-details"
+            aria-label="Nama anggota tim yang melakukan tindakan"
+            value={selection.teamDetails}
+            onChange={(event) => setSelection((current) => ({ ...current, teamDetails: event.target.value }))}
+            placeholder="Masukkan nama anggota tim secara manual"
+          />
+        </div>
+      )}
+      <input type="hidden" name="action_taken_by" value={serializedValue} />
+    </>
+  );
+}
+
+function ReportDepartmentPicker({
+  departments,
+  initialValue = "",
+  optionsError,
+  onAdd,
+}: {
+  departments: string[];
+  initialValue?: string;
+  optionsError: string;
+  onAdd: (name: string) => Promise<string>;
+}) {
+  const [selectedDepartment, setSelectedDepartment] = useState(initialValue);
+  const [showAdd, setShowAdd] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const options = uniqueDepartmentOptions([...departments, ...(initialValue ? [initialValue] : [])]);
+
+  useEffect(() => setSelectedDepartment(initialValue), [initialValue]);
+
+  async function addDepartment() {
+    const name = draft.trim().replace(/\s+/g, " ");
+    if (name.length < 2 || name.length > 80) {
+      setError("Nama departemen harus terdiri dari 2–80 karakter.");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      const savedName = await onAdd(name);
+      setSelectedDepartment(savedName);
+      setDraft("");
+      setShowAdd(false);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Departemen baru gagal disimpan.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <>
+      <select aria-label="Departemen terkait" required name="responsible_department" value={selectedDepartment} onChange={(event) => setSelectedDepartment(event.target.value)}>
+        <option value="" disabled>Pilih departemen terkait</option>
+        {options.map((department) => <option key={department} value={department}>{department}</option>)}
+      </select>
+      {optionsError && <span className="field-hint" role="alert">{optionsError}</span>}
+      <button className="button button-secondary department-add-trigger" type="button" onClick={() => { setShowAdd((current) => !current); setError(""); }}>
+        {showAdd ? "Tutup tambah departemen" : "Tambah departemen baru"}
+      </button>
+      {showAdd && (
+        <div className="department-option-add">
+          <input aria-label="Nama departemen baru" maxLength={80} value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Ketik nama departemen, misalnya Farmasi" />
+          <button className="button button-primary" type="button" disabled={saving} onClick={() => void addDepartment()}>
+            {saving ? "Menyimpan..." : "Simpan ke daftar"}
+          </button>
+        </div>
+      )}
+      {error && <span className="field-hint form-error" role="alert">{error}</span>}
+    </>
   );
 }
 
@@ -609,6 +922,7 @@ function parseIncidentFrequency(value: unknown): IncidentFrequency | null {
 
 export default function Portal() {
   const [page, setPage] = useState<PageKey>("home");
+  const [pmkpSection, setPmkpSection] = useState<PmkpSection>("dashboard");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [notification, setNotification] = useState("");
@@ -640,6 +954,8 @@ export default function Portal() {
   const [historicalSummaryLoading, setHistoricalSummaryLoading] = useState(false);
   const [historicalSummaryError, setHistoricalSummaryError] = useState("");
   const [reportSubmitting, setReportSubmitting] = useState(false);
+  const [customReportDepartments, setCustomReportDepartments] = useState<string[]>([]);
+  const [departmentOptionsError, setDepartmentOptionsError] = useState("");
   const [editingIncident, setEditingIncident] = useState<Incident | null>(null);
   const [incidentDialogMode, setIncidentDialogMode] = useState<"verify" | "request" | "correct" | null>(null);
   const [editSubmitting, setEditSubmitting] = useState(false);
@@ -679,6 +995,35 @@ export default function Portal() {
       subscription.unsubscribe();
     };
   }, []);
+
+  useEffect(() => {
+    if (!supabase || !session?.user.id) {
+      setCustomReportDepartments([]);
+      setDepartmentOptionsError("");
+      return;
+    }
+
+    let active = true;
+    void supabase
+      .from("incident_report_department_options")
+      .select("name")
+      .order("name")
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) {
+          setDepartmentOptionsError(
+            `Daftar departemen tambahan gagal dimuat: ${error.message}. Jalankan migration 202612190002_incident_report_department_options.sql.`,
+          );
+          return;
+        }
+        setCustomReportDepartments((data ?? []).flatMap((row) => typeof row.name === "string" ? [row.name] : []));
+        setDepartmentOptionsError("");
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [session?.user.id, supabase]);
 
   useEffect(() => {
     if (!supabase || !session?.user.id) {
@@ -971,7 +1316,7 @@ export default function Portal() {
       supabase
         .from("incident_reports")
         .select("*")
-        .eq("created_by", session.user.id)
+        .or(`created_by.eq.${session.user.id},current_owner_id.eq.${session.user.id}`)
         .order("reported_at", { ascending: false }),
       supabase
         .from("incident_edit_requests")
@@ -1031,6 +1376,10 @@ export default function Portal() {
       return;
     }
     const formData = new FormData(form);
+    if (formData.getAll("action_taken_by_options").length === 0) {
+      showNotice("Pilih minimal satu pelaksana tindakan.");
+      return;
+    }
     const impact = String(formData.get("impact") ?? "");
     const probability = String(formData.get("probability") ?? "");
     const grade = calculateGrade(impact, probability);
@@ -1269,6 +1618,10 @@ export default function Portal() {
     if (!supabase || !session?.user.id || !editingIncident || editingIncident.editRequestStatus !== "approved") return;
 
     const formData = new FormData(event.currentTarget);
+    if (formData.has("action_taken_by") && formData.getAll("action_taken_by_options").length === 0) {
+      setReportActionError("Pilih minimal satu pelaksana tindakan.");
+      return;
+    }
     const file = formData.get("attachment");
     if (file instanceof File && file.size > 10 * 1024 * 1024) {
       setReportActionError("Ukuran lampiran melebihi batas 10 MB.");
@@ -1384,14 +1737,49 @@ export default function Portal() {
     showNotice("Koreksi tersimpan. Laporan dikunci kembali dan harus diverifikasi Karu ulang.");
   }
 
-  const navItems: { key: PageKey; label: string; icon: string }[] = profile?.role === "pmkp"
-    ? [{ key: "pmkp", label: "Arsip & Tindak Lanjut", icon: "investigation" }]
-    : [
-        { key: "home", label: "Beranda", icon: "home" },
-        { key: "report", label: "Buat Laporan", icon: "report" },
-        { key: "quality", label: "Laporan Saya", icon: "chart" },
-        { key: "investigation", label: "Investigasi sederhana", icon: "investigation" },
-      ];
+  async function addReportDepartmentOption(input: string): Promise<string> {
+    if (!supabase || !session?.user.id) throw new Error("Sesi akun tidak tersedia. Silakan masuk kembali.");
+    const name = input.trim().replace(/\s+/g, " ");
+    const existing = uniqueDepartmentOptions([...REPORT_DEPARTMENT_DEFAULTS, ...customReportDepartments])
+      .find((department) => department.toLocaleLowerCase("id-ID") === name.toLocaleLowerCase("id-ID"));
+    if (existing) return existing;
+
+    const { data, error } = await supabase
+      .from("incident_report_department_options")
+      .insert({ name })
+      .select("name")
+      .single();
+
+    if (error) {
+      if (error.code === "23505") {
+        const { data: refreshedOptions, error: refreshError } = await supabase
+          .from("incident_report_department_options")
+          .select("name")
+          .order("name");
+        if (refreshError) throw new Error(`Departemen sudah tercatat, tetapi daftar gagal dimuat: ${refreshError.message}`);
+        const names = (refreshedOptions ?? []).flatMap((row) => typeof row.name === "string" ? [row.name] : []);
+        setCustomReportDepartments(names);
+        const duplicate = names.find((department) => department.toLocaleLowerCase("id-ID") === name.toLocaleLowerCase("id-ID"));
+        if (duplicate) return duplicate;
+      }
+      if (error.code === "PGRST205" || error.message.includes("incident_report_department_options")) {
+        throw new Error("Tabel daftar departemen belum tersedia. Jalankan SQL migration 202612190002_incident_report_department_options.sql, lalu muat ulang aplikasi.");
+      }
+      throw new Error(`Departemen gagal disimpan: ${error.message}`);
+    }
+
+    setCustomReportDepartments((current) => uniqueDepartmentOptions([...current, data.name]));
+    setDepartmentOptionsError("");
+    return data.name;
+  }
+
+  const reportDepartmentOptions = uniqueDepartmentOptions([...REPORT_DEPARTMENT_DEFAULTS, ...customReportDepartments]);
+  const navItems: { key: PageKey; label: string; icon: string }[] = [
+    { key: "home", label: "Beranda", icon: "home" },
+    { key: "report", label: "Buat Laporan", icon: "report" },
+    { key: "quality", label: "Laporan Saya", icon: "chart" },
+    { key: "investigation", label: "Investigasi sederhana", icon: "investigation" },
+  ];
   const gradeCounts: Record<Grade, number> = {
     BIRU: incidents.filter((incident) => incident.grade === "BIRU").length,
     HIJAU: incidents.filter((incident) => incident.grade === "HIJAU").length,
@@ -1471,7 +1859,36 @@ export default function Portal() {
 
         <div className="nav-caption">MENU UTAMA</div>
         <nav className="main-nav" aria-label="Navigasi utama">
-          {navItems.map((item) => (
+          {profile.role === "pmkp" ? (
+            <div className="pmkp-nav-group">
+              <div className="nav-item nav-item-active pmkp-nav-parent">
+                <Icon name="investigation" />
+                <span>Ruang Kerja PMKP</span>
+              </div>
+              <div className="pmkp-nav-submenu" role="group" aria-label="Menu ruang kerja PMKP">
+                {([
+                  { key: "dashboard", label: "Dashboard", icon: "home" },
+                  { key: "manage", label: "Kelola laporan", icon: "report" },
+                  { key: "archive", label: "Arsip", icon: "chart" },
+                ] as const).map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`pmkp-nav-subitem ${pmkpSection === item.key ? "pmkp-nav-subitem-active" : ""}`}
+                    aria-current={pmkpSection === item.key ? "page" : undefined}
+                    onClick={() => {
+                      setPage("pmkp");
+                      setPmkpSection(item.key);
+                      setSidebarOpen(false);
+                    }}
+                  >
+                    <Icon name={item.icon} size={16} />
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : navItems.map((item) => (
             <button
               key={item.key}
               className={`nav-item ${page === item.key ? "nav-item-active" : ""}`}
@@ -1502,7 +1919,7 @@ export default function Portal() {
         <header className="topbar">
           <div className="topbar-leading">
             <button className="icon-button menu-button" aria-label="Buka menu" onClick={() => setSidebarOpen(true)}><Icon name="menu" /></button>
-            <div className="breadcrumb"><span>Portal E-IKP</span><b>/</b><strong>{pageTitles[page]}</strong></div>
+            <div className="breadcrumb"><span>Portal E-IKP</span><b>/</b><strong>{page === "pmkp" ? pmkpSectionTitles[pmkpSection] : pageTitles[page]}</strong></div>
           </div>
           <div className="topbar-actions">
             <span className="demo-indicator"><i /> Uji coba</span>
@@ -1521,7 +1938,11 @@ export default function Portal() {
 
         <div className="page-content">
           {page === "pmkp" && profile.role === "pmkp" && supabase && (
-            <PmkpWorkspace supabase={supabase} />
+            <PmkpWorkspace
+              supabase={supabase}
+              section={pmkpSection}
+              onSectionChange={setPmkpSection}
+            />
           )}
 
           {page === "home" && (
@@ -1647,8 +2068,7 @@ export default function Portal() {
                     <Field label="Nama pasien"><input required name="patient_name" type="text" placeholder="Masukkan nama sesuai data resmi" /></Field>
                     <Field label="Nomor rekam medis"><input required name="medical_record_number" type="text" placeholder="Contoh: 00-12-34" /></Field>
                     <Field label="Ruangan / unit pelapor"><input value={profile.unit} readOnly aria-readonly="true" /></Field>
-                    <Field label="Umur pasien"><input required name="patient_age" type="text" placeholder="Contoh: 45 tahun" /></Field>
-                    <Field label="Kelompok umur"><select required name="age_group" defaultValue=""><option value="" disabled>Pilih kelompok umur</option><option>0–1 bulan</option><option>&gt;1 bulan–1 tahun</option><option>&gt;1–5 tahun</option><option>&gt;5–15 tahun</option><option>&gt;15–30 tahun</option><option>&gt;30–65 tahun</option><option>&gt;65 tahun</option></select></Field>
+                    <PatientAgeFields />
                     <Field label="Jenis kelamin"><select required name="gender" defaultValue=""><option value="" disabled>Pilih jenis kelamin</option><option>Laki-laki</option><option>Perempuan</option></select></Field>
                     <Field label="Penanggung biaya"><select required name="payer" defaultValue=""><option value="" disabled>Pilih penanggung biaya</option><option>BPJS</option><option>Pribadi</option><option>Asuransi swasta</option><option>Jamkesda</option><option>Perusahaan</option><option>Lainnya</option></select></Field>
                   </div>
@@ -1656,8 +2076,8 @@ export default function Portal() {
 
                 <FormSection number="02" title="Rincian kejadian" description="Jelaskan apa yang terjadi, kapan, dan bagaimana dampaknya.">
                   <div className="form-grid">
-                    <Field label="Tanggal insiden"><input required name="incident_date" type="date" /></Field>
-                    <Field label="Waktu insiden"><input required name="incident_time" type="time" /></Field>
+                    <div className="field"><span className="field-label">Tanggal insiden</span><IndonesianDateInput required name="incident_date" /></div>
+                    <div className="field"><span className="field-label">Waktu insiden</span><IndonesianTimeInput required name="incident_time" /></div>
                     <Field label="Jenis insiden"><select required name="incident_type" defaultValue=""><option value="" disabled>Pilih jenis insiden</option><option value="KPC">Kondisi Potensial Cedera (KPC)</option><option value="KNC">Kejadian Nyaris Cedera (KNC)</option><option value="KTC">Kejadian Tidak Cedera (KTC)</option><option value="KTD">Kejadian Tidak Diharapkan (KTD)</option><option value="Sentinel">Kejadian Sentinel</option></select></Field>
                     <Field label="Insiden menyangkut"><select required name="incident_concerns" defaultValue=""><option value="" disabled>Pilih jenis pelayanan</option><option>Pasien rawat inap</option><option>Pasien rawat jalan</option><option>Pasien IGD</option><option>Lainnya</option></select></Field>
                     <Field label="Terkait pelayanan / pemeriksaan" className="field-full"><select required name="related_service" defaultValue=""><option value="" disabled>Pilih pelayanan</option><option>Penyakit Dalam dan Subspesialisasinya</option><option>Anak dan Subspesialisasinya</option><option>Bedah dan Subspesialisasinya</option><option>Obstetri Gynekologi dan Subspesialisasinya</option><option>THT dan Subspesialisasinya</option><option>Mata dan Subspesialisasinya</option><option>Saraf dan Subspesialisasinya</option><option>Anastesi dan Subspesialisasinya</option><option>Kulit & Kelamin dan Subspesialisasinya</option><option>Jantung dan Subspesialisasinya</option><option>Paru dan Subspesialisasinya</option><option>Jiwa dan Subspesialisasinya</option><option>Urologi dan Subspesialisasinya</option><option>Orthopedi dan Subspesialisasinya</option><option>Lain-lain</option></select></Field>
@@ -1696,9 +2116,9 @@ export default function Portal() {
                       if (reportImpact) setReportGrade(calculateGrade(reportImpact, probability));
                     }}><option value="" disabled>Pilih kemungkinan terjadi</option><option value="1">Sangat jarang (&gt;5 tahun/kali)</option><option value="2">Jarang (&gt;2–5 tahun/kali)</option><option value="3">Mungkin (1–2 tahun/kali)</option><option value="4">Sering (beberapa kali/tahun)</option><option value="5">Sangat sering (tiap minggu/bulan)</option></select></Field>
                     <Field label="Lokasi kejadian"><input required name="incident_location" type="text" placeholder="Contoh: Ruang Melati" /></Field>
-                    <Field label="Departemen terkait"><select required name="responsible_department" defaultValue=""><option value="" disabled>Pilih unit terkait</option>{HOSPITAL_UNITS.map((unit) => <option key={unit}>{unit}</option>)}</select></Field>
+                    <div className="field field-full"><span className="field-label">Departemen terkait</span><ReportDepartmentPicker departments={reportDepartmentOptions} optionsError={departmentOptionsError} onAdd={addReportDepartmentOption} /></div>
                     <Field label="Tindakan segera" className="field-full"><textarea required name="immediate_action" rows={3} placeholder="Tindakan yang dilakukan setelah insiden dan hasilnya..." /></Field>
-                    <Field label="Dilakukan oleh"><select required name="action_taken_by" defaultValue=""><option value="" disabled>Pilih</option><option>Tim</option><option>Dokter</option><option>Perawat</option><option>Bidan</option><option>Petugas lainnya</option></select></Field>
+                    <div className="field field-full"><span className="field-label">Dilakukan oleh</span><ActionTakenByFields /></div>
                     <Field label="Pernah terjadi sebelumnya?"><select required name="happened_before" defaultValue=""><option value="" disabled>Pilih jawaban</option><option>Ya</option><option>Tidak</option></select></Field>
                     <Field label="Tindakan pencegahan sebelumnya"><input name="previous_prevention" type="text" placeholder="Jika pernah, jelaskan singkat" /></Field>
                     <Field label="Lampiran foto / dokumen" className="field-full">
@@ -1716,7 +2136,7 @@ export default function Portal() {
                 <FormSection number="03" title="Identitas pelapor" description="Informasi pelapor dan paraf pembuat laporan.">
                   <div className="form-grid">
                     <Field label="Nama pelapor"><input required name="reporter_name" type="text" placeholder="Nama lengkap pelapor" /></Field>
-                    <Field label="Tanggal melapor"><input required name="reported_at" type="date" defaultValue={new Date().toISOString().slice(0, 10)} /></Field>
+                    <div className="field"><span className="field-label">Tanggal melapor</span><IndonesianDateInput required name="reported_at" defaultValue={getJakartaDate()} /></div>
                     <Field label="Orang pertama yang melapor"><select required name="first_reporter" defaultValue=""><option value="" disabled>Pilih pelapor pertama</option><option>Karyawan (dokter / perawat / lainnya)</option><option>Pasien</option><option>Keluarga / pendamping</option><option>Pengunjung</option><option>Lainnya</option></select></Field>
                     <div className="field field-full">
                       <span className="field-label">Tanda tangan / paraf pelapor</span>
@@ -1822,6 +2242,9 @@ export default function Portal() {
           incident={editingIncident}
           unit={profile.unit}
           allowedFields={editingIncident.editRequestFields ?? []}
+          departments={reportDepartmentOptions}
+          departmentOptionsError={departmentOptionsError}
+          onAddDepartment={addReportDepartmentOption}
           submitting={editSubmitting}
           error={reportActionError}
           onClose={() => {
@@ -1894,7 +2317,7 @@ function ReportPrintSheet({
       <h2 className="print-section-title">02. Rincian Kejadian</h2>
       <table className="investigation-print-table report-print-table">
         <tbody>
-          <tr><th>Tanggal insiden</th><td>{formatPrintDate(report.incident_date)}</td><th>Waktu insiden</th><td>{report.incident_time.slice(0, 5)}</td></tr>
+          <tr><th>Tanggal insiden</th><td>{formatPrintDate(report.incident_date)}</td><th>Waktu insiden</th><td>{report.incident_time.slice(0, 5)} WIB</td></tr>
           <tr><th>Jenis insiden</th><td>{incidentTypeLabels[report.incident_type] ?? report.incident_type}</td><th>Insiden menyangkut</th><td>{report.incident_concerns}</td></tr>
           <tr><th>Terkait pelayanan / pemeriksaan</th><td colSpan={3}>{report.related_service}</td></tr>
           <tr><th>Insiden (ringkasan)</th><td colSpan={3} className="print-text-cell">{report.incident_summary}</td></tr>
@@ -2739,7 +3162,7 @@ function SimpleInvestigationPage({
                       <div className="form-grid">
                         <Field label="Tindakan yang dilakukan" hint="Catat tindakan yang sudah dilakukan, bukan rencana yang belum terlaksana."><textarea rows={2} value={entry.action} onChange={(event) => updateAction(index, "action", event.target.value)} /></Field>
                         <Field label="Penanggung jawab" hint="Nama/unit yang benar-benar bertanggung jawab atas tindakan tersebut."><input value={entry.owner} onChange={(event) => updateAction(index, "owner", event.target.value)} /></Field>
-                        <Field label="Tanggal" hint="Tanggal tindakan dilakukan."><input type="date" value={entry.date} onChange={(event) => updateAction(index, "date", event.target.value)} /></Field>
+                        <div className="field"><span className="field-label">Tanggal</span><IndonesianDateInput value={entry.date} onChange={(value) => updateAction(index, "date", value)} /><span className="field-hint">Tanggal tindakan dilakukan.</span></div>
                       </div>
                     </div>
                   ))}
@@ -2756,7 +3179,7 @@ function SimpleInvestigationPage({
                       <div className="form-grid">
                         <Field label="Rekomendasi" hint="Usulkan perbaikan yang spesifik, realistis, dan berorientasi pada sistem."><textarea rows={2} value={entry.recommendation} onChange={(event) => updateRecommendation(index, "recommendation", event.target.value)} /></Field>
                         <Field label="Penanggung jawab" hint="Unit/orang yang akan melaksanakan rekomendasi."><input value={entry.owner} onChange={(event) => updateRecommendation(index, "owner", event.target.value)} /></Field>
-                        <Field label="Tanggal" hint="Target waktu pelaksanaan rekomendasi."><input type="date" value={entry.date} onChange={(event) => updateRecommendation(index, "date", event.target.value)} /></Field>
+                        <div className="field"><span className="field-label">Tanggal</span><IndonesianDateInput value={entry.date} onChange={(value) => updateRecommendation(index, "date", value)} /><span className="field-hint">Target waktu pelaksanaan rekomendasi.</span></div>
                       </div>
                     </div>
                   ))}
@@ -2769,14 +3192,16 @@ function SimpleInvestigationPage({
                     <input required value={managerName} onChange={(event) => setManagerName(event.target.value)} />
                     <span className="field-hint">Nama pejabat yang mengesahkan dan bertanggung jawab atas lembar investigasi.</span>
                   </Field>
-                  <Field label="Tanggal mulai investigasi">
-                    <input required type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} />
+                  <div className="field">
+                    <span className="field-label">Tanggal mulai investigasi</span>
+                    <IndonesianDateInput required value={startDate} onChange={setStartDate} />
                     <span className="field-hint">Tanggal investigasi mulai dilakukan.</span>
-                  </Field>
-                  <Field label="Tanggal selesai investigasi">
-                    <input type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} />
+                  </div>
+                  <div className="field">
+                    <span className="field-label">Tanggal selesai investigasi</span>
+                    <IndonesianDateInput value={endDate} onChange={setEndDate} />
                     <span className="field-hint">Isi setelah investigasi selesai; tanda tangan dilengkapi pada lembar cetak.</span>
-                  </Field>
+                  </div>
                   <Field label="Investigasi lengkap" hint="Pilih Ya bila analisis dan tindak lanjut awal sudah cukup terdokumentasi.">
                     <select value={investigationComplete} onChange={(event) => setInvestigationComplete(event.target.value)}>
                       <option value="">Belum ditentukan</option><option value="ya">Ya</option><option value="tidak">Tidak</option>
@@ -2824,7 +3249,7 @@ function SimpleInvestigationPage({
               <tr><th>ID Laporan</th><td>{selectedIncident.id}</td><th>Unit</th><td>{unit}</td></tr>
               <tr><th>Nama Pasien</th><td>{selectedIncident.patient}</td><th>Nomor MR</th><td>{selectedIncident.report.medical_record_number}</td></tr>
               <tr><th>Kejadian</th><td>{selectedIncident.incident}</td><th>Grading Risiko</th><td>{selectedIncident.grade}</td></tr>
-              <tr><th>Tanggal Insiden</th><td>{formatPrintDate(selectedIncident.report.incident_date)}</td><th>Waktu</th><td>{selectedIncident.report.incident_time.slice(0, 5)}</td></tr>
+              <tr><th>Tanggal Insiden</th><td>{formatPrintDate(selectedIncident.report.incident_date)}</td><th>Waktu</th><td>{selectedIncident.report.incident_time.slice(0, 5)} WIB</td></tr>
             </tbody>
           </table>
 
@@ -3031,7 +3456,7 @@ function KaruVerificationDialog({
             <h3>02. Rincian Kejadian</h3>
             <dl className="report-review-grid">
               <ReviewField label="Tanggal insiden" value={formatPrintDate(report.incident_date)} />
-              <ReviewField label="Waktu insiden" value={report.incident_time.slice(0, 5)} />
+              <ReviewField label="Waktu insiden" value={`${report.incident_time.slice(0, 5)} WIB`} />
               <ReviewField label="Jenis insiden" value={incidentTypeLabels[report.incident_type] ?? report.incident_type} />
               <ReviewField label="Insiden menyangkut" value={report.incident_concerns} />
               <ReviewField label="Terkait pelayanan / pemeriksaan" value={report.related_service} wide />
@@ -3079,7 +3504,7 @@ function KaruVerificationDialog({
           <form className="edit-report-form" onSubmit={onSubmit}>
             <div className="form-grid">
               <Field label="Nama Karu / penerima"><input required name="receiver_name" defaultValue={incident.receiverName ?? ""} placeholder="Nama Karu / koordinator" /></Field>
-              <Field label="Tanggal verifikasi"><input required name="received_at" type="date" defaultValue={incident.receivedAt ?? getJakartaDate()} /></Field>
+              <div className="field"><span className="field-label">Tanggal verifikasi</span><IndonesianDateInput required name="received_at" defaultValue={incident.receivedAt ?? getJakartaDate()} /></div>
               <div className="field field-full">
                 <span className="field-label">Tanda tangan / paraf Karu</span>
                 <SignaturePad
@@ -3154,6 +3579,9 @@ function ReportCorrectionDialog({
   incident,
   unit,
   allowedFields,
+  departments,
+  departmentOptionsError,
+  onAddDepartment,
   submitting,
   error,
   onClose,
@@ -3162,6 +3590,9 @@ function ReportCorrectionDialog({
   incident: Incident;
   unit: string;
   allowedFields: string[];
+  departments: string[];
+  departmentOptionsError: string;
+  onAddDepartment: (name: string) => Promise<string>;
   submitting: boolean;
   error: string;
   onClose: () => void;
@@ -3187,8 +3618,7 @@ function ReportCorrectionDialog({
               <Field label="Nama pasien"><input required name="patient_name" defaultValue={report.patient_name} /></Field>
               <Field label="Nomor rekam medis"><input required name="medical_record_number" defaultValue={report.medical_record_number} /></Field>
               <Field label="Ruangan / unit pelapor"><input value={unit} readOnly aria-readonly="true" /></Field>
-              <Field label="Umur pasien"><input required name="patient_age" defaultValue={report.patient_age} /></Field>
-              <Field label="Kelompok umur"><select required name="age_group" defaultValue={report.age_group}><option value="0–1 bulan">0–1 bulan</option><option value="&gt;1 bulan–1 tahun">&gt;1 bulan–1 tahun</option><option value="&gt;1–5 tahun">&gt;1–5 tahun</option><option value="&gt;5–15 tahun">&gt;5–15 tahun</option><option value="&gt;15–30 tahun">&gt;15–30 tahun</option><option value="&gt;30–65 tahun">&gt;30–65 tahun</option><option value="&gt;65 tahun">&gt;65 tahun</option></select></Field>
+              <PatientAgeFields initialAge={report.patient_age} />
               <Field label="Jenis kelamin"><select required name="gender" defaultValue={report.gender}><option>Laki-laki</option><option>Perempuan</option></select></Field>
               <Field label="Penanggung biaya"><select required name="payer" defaultValue={report.payer}><option>BPJS</option><option>Pribadi</option><option>Asuransi swasta</option><option>Jamkesda</option><option>Perusahaan</option><option>Lainnya</option></select></Field>
             </div>
@@ -3197,8 +3627,8 @@ function ReportCorrectionDialog({
           <FormSection number="02" title="Rincian kejadian" description="Koreksi waktu, kronologi, dan klasifikasi insiden.">
             <fieldset className="correction-scope-lock" disabled={!allowedFields.includes("incident_details")}>
             <div className="form-grid">
-              <Field label="Tanggal insiden"><input required name="incident_date" type="date" defaultValue={report.incident_date} /></Field>
-              <Field label="Waktu insiden"><input required name="incident_time" type="time" defaultValue={report.incident_time.slice(0, 5)} /></Field>
+              <div className="field"><span className="field-label">Tanggal insiden</span><IndonesianDateInput required name="incident_date" defaultValue={report.incident_date} /></div>
+              <div className="field"><span className="field-label">Waktu insiden</span><IndonesianTimeInput required name="incident_time" defaultValue={report.incident_time.slice(0, 5)} /></div>
               <Field label="Jenis insiden"><select required name="incident_type" defaultValue={report.incident_type}><option value="KPC">Kondisi Potensial Cedera (KPC)</option><option value="KNC">Kejadian Nyaris Cedera (KNC)</option><option value="KTC">Kejadian Tidak Cedera (KTC)</option><option value="KTD">Kejadian Tidak Diharapkan (KTD)</option><option value="Sentinel">Kejadian Sentinel</option></select></Field>
               <Field label="Insiden menyangkut"><select required name="incident_concerns" defaultValue={report.incident_concerns}><option>Pasien rawat inap</option><option>Pasien rawat jalan</option><option>Pasien IGD</option><option>Lainnya</option></select></Field>
               <Field label="Terkait pelayanan / pemeriksaan" className="field-full"><select required name="related_service" defaultValue={report.related_service}><option>Penyakit Dalam dan Subspesialisasinya</option><option>Anak dan Subspesialisasinya</option><option>Bedah dan Subspesialisasinya</option><option>Obstetri Gynekologi dan Subspesialisasinya</option><option>THT dan Subspesialisasinya</option><option>Mata dan Subspesialisasinya</option><option>Saraf dan Subspesialisasinya</option><option>Anastesi dan Subspesialisasinya</option><option>Kulit & Kelamin dan Subspesialisasinya</option><option>Jantung dan Subspesialisasinya</option><option>Paru dan Subspesialisasinya</option><option>Jiwa dan Subspesialisasinya</option><option>Urologi dan Subspesialisasinya</option><option>Orthopedi dan Subspesialisasinya</option><option>Lain-lain</option></select></Field>
@@ -3207,9 +3637,9 @@ function ReportCorrectionDialog({
               <Field label="Dampak terhadap pasien"><select required name="impact" defaultValue={report.impact}><option value="5">Kematian</option><option value="4">Cedera berat / irreversibel</option><option value="3">Cedera sedang / reversibel</option><option value="2">Cedera ringan</option><option value="1">Tidak ada cedera</option></select></Field>
               <Field label="Probabilitas"><select required name="probability" defaultValue={report.probability}><option value="1">Sangat jarang (&gt;5 tahun/kali)</option><option value="2">Jarang (&gt;2–5 tahun/kali)</option><option value="3">Mungkin (1–2 tahun/kali)</option><option value="4">Sering (beberapa kali/tahun)</option><option value="5">Sangat sering (tiap minggu/bulan)</option></select></Field>
               <Field label="Lokasi kejadian"><input required name="incident_location" defaultValue={report.incident_location} /></Field>
-              <Field label="Departemen terkait"><select required name="responsible_department" defaultValue={report.responsible_department}>{HOSPITAL_UNITS.map((hospitalUnit) => <option key={hospitalUnit}>{hospitalUnit}</option>)}</select></Field>
+              <div className="field field-full"><span className="field-label">Departemen terkait</span><ReportDepartmentPicker departments={departments} initialValue={report.responsible_department} optionsError={departmentOptionsError} onAdd={onAddDepartment} /></div>
               <Field label="Tindakan segera" className="field-full"><textarea required name="immediate_action" rows={3} defaultValue={report.immediate_action} /></Field>
-              <Field label="Dilakukan oleh"><select required name="action_taken_by" defaultValue={report.action_taken_by}><option>Tim</option><option>Dokter</option><option>Perawat</option><option>Bidan</option><option>Petugas lainnya</option></select></Field>
+              <div className="field field-full"><span className="field-label">Dilakukan oleh</span><ActionTakenByFields initialValue={report.action_taken_by} /></div>
               <Field label="Pernah terjadi sebelumnya?"><select required name="happened_before" defaultValue={report.happened_before ? "Ya" : "Tidak"}><option>Ya</option><option>Tidak</option></select></Field>
               <Field label="Tindakan pencegahan sebelumnya"><input name="previous_prevention" defaultValue={report.previous_prevention} /></Field>
             </div>
@@ -3220,7 +3650,7 @@ function ReportCorrectionDialog({
             <div className="form-grid">
               <Field label="Nama pelapor"><input required name="reporter_name" defaultValue={report.reporter_name} /></Field>
               <Field label="Orang pertama yang melapor"><select required name="first_reporter" defaultValue={report.first_reporter}><option>Karyawan (dokter / perawat / lainnya)</option><option>Pasien</option><option>Keluarga / pendamping</option><option>Pengunjung</option><option>Lainnya</option></select></Field>
-              <Field label="Tanggal melapor"><input required name="reported_at" type="date" defaultValue={report.reported_at.slice(0, 10)} /></Field>
+              <div className="field"><span className="field-label">Tanggal melapor</span><IndonesianDateInput required name="reported_at" defaultValue={report.reported_at.slice(0, 10)} /></div>
             </div>
             </fieldset>
             <fieldset className="correction-scope-lock" disabled={!allowedFields.includes("attachments")}>
