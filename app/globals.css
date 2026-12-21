@@ -143,6 +143,14 @@ h1 span { color: var(--red); }
 .historical-breakdown li { display: flex; justify-content: space-between; gap: 8px; color: #667085; font-size: 11px; }
 .historical-breakdown li strong { color: #41424a; font-weight: 700; white-space: nowrap; }
 .history-empty { color: #999aa2; font-size: 9px; }
+.unit-historical-metrics { grid-template-columns: minmax(0, 1fr); }
+.unit-historical-reports { display: grid; gap: 9px; }
+.unit-historical-reports h4 { margin: 0; color: #344054; font: 700 12px "Manrope", sans-serif; }
+.unit-historical-reports ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.unit-historical-reports li { display: grid; gap: 5px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #fbfcfe; }
+.unit-historical-reports li > div { display: flex; justify-content: space-between; gap: 12px; }
+.unit-historical-reports li strong { color: #344054; font-size: 12px; }
+.unit-historical-reports li span, .unit-historical-reports li small { color: #667085; font-size: 10px; }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 15px; }
 .panel-heading h3 { margin: 0 0 6px; color: #1d2939; font: 700 16px "Manrope", sans-serif; }
 .panel-heading p { margin: 0; color: #667085; font-size: 12px; }
@@ -332,12 +340,11 @@ h1 span { color: var(--red); }
 .field input::placeholder, .field textarea::placeholder { color: #b0b0b7; }
 .field input:focus, .field select:focus, .field textarea:focus, .filter-toolbar select:focus { border-color: #a94450; box-shadow: 0 0 0 3px #9a29381a; }
 .patient-age-inputs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.patient-age-part, .localized-time-part { display: grid; min-width: 0; gap: 4px; }
-.patient-age-part > span, .localized-time-part > span { color: #667085; font-size: 10px; }
-.localized-time-part input, .patient-age-part input { min-width: 0; text-align: center; }
+.patient-age-part { display: grid; min-width: 0; gap: 4px; }
+.patient-age-part > span { color: #667085; font-size: 10px; }
+.patient-age-part input { min-width: 0; text-align: center; }
 .localized-time-input { display: flex; align-items: end; gap: 8px; }
-.localized-time-part { width: 74px; }
-.localized-time-separator { padding-bottom: 12px; color: #667085; font-weight: 700; }
+.localized-time-input input { flex: 1; min-width: 0; }
 .localized-time-zone { padding-bottom: 12px; color: #667085; font-size: 10px; }
 .patient-age-group { display: flex; min-height: 44px; align-items: center; padding: 10px 12px; border: 1px solid #d5dbe5; border-radius: 8px; color: #47745b; background: #f5faf7; font-size: 12px; }
 .action-taken-by-options { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -367,6 +374,13 @@ h1 span { color: var(--red); }
 .incident-frequency-summary b { color: #8f2638; }
 .incident-frequency-summary small { margin-top: 3px; color: #7b8491; font-size: 11px; }
 .incident-frequency-error { border-color: #f0d7da; color: #9c303a; background: #fff6f7; }
+.duplicate-patient-notice, .duplicate-patient-message, .duplicate-patient-error { margin: 0; padding: 12px 14px; border: 1px solid #e4e9ef; border-radius: 8px; color: #526071; background: #f8fafc; font-size: 12px; line-height: 1.6; }
+.duplicate-patient-notice { display: grid; gap: 4px; border-color: #f1dfc2; color: #795b27; background: #fffbf3; }
+.duplicate-patient-notice strong { font-size: 13px; }
+.duplicate-patient-notice p { margin: 0; }
+.duplicate-patient-notice b { color: #344054; }
+.duplicate-patient-notice small { color: #7b8491; font-size: 11px; }
+.duplicate-patient-error { border-color: #f0d7da; color: #9c303a; background: #fff6f7; }
 .form-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 24px; background: #fbfcfe; }
 .form-footer > span { display: flex; align-items: center; gap: 7px; color: #596579; font-size: 12px; }
 .form-footer > span svg { color: #9c7377; }

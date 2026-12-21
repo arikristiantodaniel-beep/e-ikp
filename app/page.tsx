@@ -4,7 +4,7 @@ import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode, RefObject } from "react";
 import type { Session } from "@supabase/supabase-js";
-import { HOSPITAL_UNITS, getUnitLoginEmail } from "@/lib/units";
+import { HOSPITAL_UNITS, getUnitDisplayName, getUnitLoginEmail, isHospitalUnit } from "@/lib/units";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import PmkpWorkspace from "./PmkpWorkspace";
 
@@ -115,6 +115,20 @@ type HistoricalArchiveSummary = {
   statusCounts: HistoricalSummaryEntry[];
   systemGradeCounts: HistoricalSummaryEntry[];
   sourceGradeCounts: HistoricalSummaryEntry[];
+};
+
+type UnitHistoricalReport = {
+  incidentDate: string | null;
+  incident: string;
+  sourceGrade: string | null;
+  systemGrade: string | null;
+  status: string | null;
+};
+
+type UnitHistoricalArchiveSummary = {
+  unit: string;
+  total: number;
+  recentReports: UnitHistoricalReport[];
 };
 
 type IncidentFrequency = {
@@ -251,21 +265,6 @@ function IndonesianDateInput({
   );
 }
 
-type TimeParts = { hour: string; minute: string };
-
-function parseTimeParts(value: string): TimeParts {
-  const match = value.match(/^(\d{1,2}):(\d{2})/);
-  return match ? { hour: match[1].padStart(2, "0"), minute: match[2] } : { hour: "", minute: "" };
-}
-
-function composeTimeValue(parts: TimeParts): string {
-  if (!/^\d{1,2}$/.test(parts.hour) || !/^\d{1,2}$/.test(parts.minute)) return "";
-  const hour = Number(parts.hour);
-  const minute = Number(parts.minute);
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return "";
-  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
-}
-
 function IndonesianTimeInput({
   name,
   value,
@@ -279,46 +278,22 @@ function IndonesianTimeInput({
   onChange?: (value: string) => void;
   required?: boolean;
 }) {
-  const initialValue = value ?? defaultValue ?? "";
-  const [parts, setParts] = useState<TimeParts>(() => parseTimeParts(initialValue));
-  const lastEmittedValue = useRef(initialValue);
-  const inputs = useRef<{ hour: HTMLInputElement | null; minute: HTMLInputElement | null }>({ hour: null, minute: null });
-
-  useEffect(() => {
-    if (value !== undefined && value !== lastEmittedValue.current) {
-      setParts(parseTimeParts(value));
-      lastEmittedValue.current = value;
-    }
-  }, [value]);
-
-  function updatePart(part: keyof TimeParts, rawValue: string) {
-    if (!/^\d*$/.test(rawValue)) return;
-    const digits = rawValue.slice(0, 2);
-    const nextParts = { ...parts, [part]: digits };
-    setParts(nextParts);
-    const timeValue = composeTimeValue(nextParts);
-    const complete = Boolean(nextParts.hour && nextParts.minute);
-    const validityMessage = complete && !timeValue ? "Masukkan jam 00–23 dan menit 00–59 dalam format 24 jam." : "";
-    Object.values(inputs.current).forEach((input) => input?.setCustomValidity(validityMessage));
-    if (timeValue) {
-      lastEmittedValue.current = timeValue;
-      onChange?.(timeValue);
-    } else {
-      lastEmittedValue.current = "";
-      onChange?.("");
-    }
-  }
-
   return (
-    <>
-      <div className="localized-time-input">
-        <div className="localized-time-part"><span>Jam</span><input ref={(element) => { inputs.current.hour = element; }} aria-label="Jam kejadian, jam (24 jam)" inputMode="numeric" placeholder="HH" maxLength={2} value={parts.hour} required={required} onChange={(event) => updatePart("hour", event.target.value)} /></div>
-        <span className="localized-time-separator" aria-hidden="true">:</span>
-        <div className="localized-time-part"><span>Menit</span><input ref={(element) => { inputs.current.minute = element; }} aria-label="Jam kejadian, menit" inputMode="numeric" placeholder="MM" maxLength={2} value={parts.minute} required={required} onChange={(event) => updatePart("minute", event.target.value)} /></div>
-        <span className="localized-time-zone">WIB · 24 jam</span>
-      </div>
-      {name && <input type="hidden" name={name} value={composeTimeValue(parts)} />}
-    </>
+    <div className="localized-time-input">
+      <input
+        type="time"
+        lang="id-ID"
+        step={60}
+        aria-label="Waktu kejadian (24 jam)"
+        name={name}
+        {...(value !== undefined
+          ? { value: value.slice(0, 5) }
+          : { defaultValue: defaultValue?.slice(0, 5) })}
+        required={required}
+        onChange={(event) => onChange?.(event.target.value)}
+      />
+      <span className="localized-time-zone">WIB · 24 jam</span>
+    </div>
   );
 }
 
@@ -866,6 +841,40 @@ function parseHistoricalSummary(value: unknown): HistoricalArchiveSummary | null
   };
 }
 
+function parseUnitHistoricalSummary(value: unknown, expectedUnit: string): UnitHistoricalArchiveSummary | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const summary = value as Record<string, unknown>;
+  if (
+    summary.unit !== expectedUnit ||
+    typeof summary.total !== "number" ||
+    !Number.isInteger(summary.total) ||
+    summary.total < 0 ||
+    !Array.isArray(summary.recentReports)
+  ) return null;
+
+  const recentReports: UnitHistoricalReport[] = [];
+  for (const rawReport of summary.recentReports) {
+    if (typeof rawReport !== "object" || rawReport === null || Array.isArray(rawReport)) return null;
+    const report = rawReport as Record<string, unknown>;
+    if (
+      (report.incidentDate !== null && typeof report.incidentDate !== "string") ||
+      typeof report.incident !== "string" ||
+      (report.sourceGrade !== null && typeof report.sourceGrade !== "string") ||
+      (report.systemGrade !== null && typeof report.systemGrade !== "string") ||
+      (report.status !== null && typeof report.status !== "string")
+    ) return null;
+    recentReports.push({
+      incidentDate: report.incidentDate as string | null,
+      incident: report.incident,
+      sourceGrade: report.sourceGrade as string | null,
+      systemGrade: report.systemGrade as string | null,
+      status: report.status as string | null,
+    });
+  }
+
+  return { unit: expectedUnit, total: summary.total, recentReports };
+}
+
 function HistoricalSummaryBreakdown({
   title,
   entries,
@@ -933,6 +942,10 @@ export default function Portal() {
   const [reportProbability, setReportProbability] = useState("");
   const [reportProbabilityManuallySelected, setReportProbabilityManuallySelected] = useState(false);
   const [reportIncidentSummary, setReportIncidentSummary] = useState("");
+  const [reportMedicalRecordNumber, setReportMedicalRecordNumber] = useState("");
+  const [duplicatePatientNames, setDuplicatePatientNames] = useState<string[]>([]);
+  const [duplicatePatientLookupLoading, setDuplicatePatientLookupLoading] = useState(false);
+  const [duplicatePatientLookupError, setDuplicatePatientLookupError] = useState("");
   const [reportFrequency, setReportFrequency] = useState<IncidentFrequency | null>(null);
   const [reportFrequencyLoading, setReportFrequencyLoading] = useState(false);
   const [reportFrequencyError, setReportFrequencyError] = useState("");
@@ -953,6 +966,9 @@ export default function Portal() {
   const [historicalSummary, setHistoricalSummary] = useState<HistoricalArchiveSummary | null>(null);
   const [historicalSummaryLoading, setHistoricalSummaryLoading] = useState(false);
   const [historicalSummaryError, setHistoricalSummaryError] = useState("");
+  const [unitHistoricalSummary, setUnitHistoricalSummary] = useState<UnitHistoricalArchiveSummary | null>(null);
+  const [unitHistoricalSummaryLoading, setUnitHistoricalSummaryLoading] = useState(false);
+  const [unitHistoricalSummaryError, setUnitHistoricalSummaryError] = useState("");
   const [reportSubmitting, setReportSubmitting] = useState(false);
   const [customReportDepartments, setCustomReportDepartments] = useState<string[]>([]);
   const [departmentOptionsError, setDepartmentOptionsError] = useState("");
@@ -1052,7 +1068,7 @@ export default function Portal() {
         }
         if (
           userProfile.role !== "pmkp" &&
-          (userProfile.role !== "pelapor" || !HOSPITAL_UNITS.includes(userProfile.unit))
+          (userProfile.role !== "pelapor" || !isHospitalUnit(userProfile.unit))
         ) {
           setAuthError("Akun Pelapor untuk unit ini tidak terdaftar.");
           setReportsLoading(false);
@@ -1138,6 +1154,54 @@ export default function Portal() {
   }, [profile?.role, profile?.unit, session?.access_token]);
 
   useEffect(() => {
+    if (!supabase || profile?.role !== "pelapor") {
+      setUnitHistoricalSummary(null);
+      setUnitHistoricalSummaryError("");
+      setUnitHistoricalSummaryLoading(false);
+      return;
+    }
+
+    let active = true;
+    setUnitHistoricalSummary(null);
+    setUnitHistoricalSummaryError("");
+    setUnitHistoricalSummaryLoading(true);
+
+    void (async () => {
+      try {
+        const { data, error } = await supabase.rpc("get_historical_ikp_unit_summary");
+        if (!active) return;
+        if (error) {
+          setUnitHistoricalSummaryError(
+            error.code === "PGRST202" || error.code === "42883"
+              ? "Ringkasan arsip per unit belum tersedia. Jalankan migration unit historis yang tercantum di README."
+              : `Arsip historis unit gagal dimuat: ${error.message}`,
+          );
+          return;
+        }
+
+        const summary = parseUnitHistoricalSummary(data, profile.unit);
+        if (!summary) {
+          setUnitHistoricalSummaryError("Format ringkasan arsip unit tidak valid.");
+          return;
+        }
+        setUnitHistoricalSummary(summary);
+      } catch (error: unknown) {
+        if (active) {
+          setUnitHistoricalSummaryError(
+            `Arsip historis unit gagal dimuat: ${error instanceof Error ? error.message : "kesalahan tidak diketahui"}`,
+          );
+        }
+      } finally {
+        if (active) setUnitHistoricalSummaryLoading(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [profile?.role, profile?.unit, supabase]);
+
+  useEffect(() => {
     let active = true;
     const summary = reportIncidentSummary.trim();
 
@@ -1188,6 +1252,60 @@ export default function Portal() {
       window.clearTimeout(timeout);
     };
   }, [profile?.role, reportIncidentSummary, supabase]);
+
+  useEffect(() => {
+    let active = true;
+    const medicalRecordNumber = reportMedicalRecordNumber.trim();
+
+    setDuplicatePatientNames([]);
+    setDuplicatePatientLookupError("");
+    setDuplicatePatientLookupLoading(false);
+
+    if (!supabase || profile?.role !== "pelapor" || medicalRecordNumber.length < 3) return;
+
+    const timeout = window.setTimeout(() => {
+      setDuplicatePatientLookupLoading(true);
+      void (async () => {
+        try {
+          const { data, error } = await supabase
+            .from("incident_reports")
+            .select("patient_name")
+            .eq("medical_record_number", medicalRecordNumber)
+            .limit(10);
+
+          if (!active) return;
+          if (error) {
+            setDuplicatePatientLookupError(
+              `Pemeriksaan nomor RM gagal: ${error.message}. Verifikasi identitas pasien secara manual.`,
+            );
+            return;
+          }
+
+          const names = Array.from(
+            new Set(
+              (data ?? [])
+                .map((report) => report.patient_name.trim())
+                .filter(Boolean),
+            ),
+          );
+          setDuplicatePatientNames(names);
+        } catch (error: unknown) {
+          if (active) {
+            setDuplicatePatientLookupError(
+              `Pemeriksaan nomor RM gagal: ${error instanceof Error ? error.message : "kesalahan tidak diketahui"}. Verifikasi identitas pasien secara manual.`,
+            );
+          }
+        } finally {
+          if (active) setDuplicatePatientLookupLoading(false);
+        }
+      })();
+    }, 350);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+    };
+  }, [profile?.role, reportMedicalRecordNumber, supabase]);
 
   useEffect(() => {
     if (reportProbabilityManuallySelected) return;
@@ -1496,6 +1614,9 @@ export default function Portal() {
     setReportProbability("");
     setReportProbabilityManuallySelected(false);
     setReportIncidentSummary("");
+    setReportMedicalRecordNumber("");
+    setDuplicatePatientNames([]);
+    setDuplicatePatientLookupError("");
     setReportFrequency(null);
     setReportFrequencyError("");
     setFileName("");
@@ -1927,8 +2048,8 @@ export default function Portal() {
               <Icon name="bell" /><span />
             </button>
             <div className="user-profile">
-              <div className="avatar">{profile.role === "pmkp" ? "PM" : profile.unit.slice(0, 2)}</div>
-              <div className="user-copy"><strong>{profile.role === "pmkp" ? "PMKP" : profile.unit}</strong><span>{profile.role === "pmkp" ? "Akses lintas unit · kelola laporan" : "Akun unit"}</span></div>
+              <div className="avatar">{profile.role === "pmkp" ? "PM" : getUnitDisplayName(profile.unit).slice(0, 2)}</div>
+              <div className="user-copy"><strong>{profile.role === "pmkp" ? "PMKP" : getUnitDisplayName(profile.unit)}</strong><span>{profile.role === "pmkp" ? "Akses lintas unit · kelola laporan" : "Akun unit"}</span></div>
               <button className="button button-secondary logout-button" onClick={() => void handleLogout()}>Keluar</button>
             </div>
           </div>
@@ -1979,11 +2100,55 @@ export default function Portal() {
                 <MetricCard title="Dalam investigasi" value={String(incidents.filter((item) => item.status === "Dalam investigasi").length)} note="Status tindak lanjut" icon="chart" tone="blue" />
               </section>
 
+              <section className="panel historical-summary-panel" aria-label={`Riwayat arsip historis unit ${getUnitDisplayName(profile.unit)}`}>
+                <div className="panel-heading">
+                  <div>
+                    <h3>Riwayat terdahulu · {getUnitDisplayName(profile.unit)}</h3>
+                    <p>Laporan dengan Ruangan atau Departemen Penyebab yang cocok dengan akun ini di arsip Excel. Identitas pasien dan kronologi lengkap tidak ditampilkan.</p>
+                  </div>
+                  <span className="history-scope-label">Unit akun</span>
+                </div>
+                {unitHistoricalSummaryLoading ? (
+                  <p className="history-message">Memuat riwayat arsip unit...</p>
+                ) : unitHistoricalSummaryError ? (
+                  <p className="history-message history-error" role="status">{unitHistoricalSummaryError}</p>
+                ) : unitHistoricalSummary && unitHistoricalSummary.total === 0 ? (
+                  <p className="history-message">Belum ditemukan laporan arsip Excel yang dipetakan ke unit {getUnitDisplayName(profile.unit)}.</p>
+                ) : unitHistoricalSummary ? (
+                  <>
+                    <div className="historical-summary-metrics unit-historical-metrics">
+                      <div><span>Total laporan terdahulu di arsip Excel</span><strong>{unitHistoricalSummary.total}</strong></div>
+                    </div>
+                    <div className="unit-historical-reports">
+                      <h4>Contoh kejadian terdahulu terbaru</h4>
+                      {unitHistoricalSummary.recentReports.length === 0 ? (
+                        <span className="history-empty">Arsip ditemukan, tetapi kolom Insiden tidak berisi deskripsi yang dapat ditampilkan.</span>
+                      ) : (
+                        <ul>
+                          {unitHistoricalSummary.recentReports.map((report, index) => (
+                            <li key={`${report.incidentDate ?? "tanpa-tanggal"}-${index}`}>
+                              <div>
+                                <strong>{report.incident}</strong>
+                                <span>{formatPrintDate(report.incidentDate) || "Tanggal tidak tercatat"}</span>
+                              </div>
+                              <small>
+                                Grading: {report.sourceGrade || report.systemGrade || "tidak tercatat"}
+                                {report.status ? ` · Status: ${report.status}` : ""}
+                              </small>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </>
+                ) : null}
+              </section>
+
               <section className="panel historical-summary-panel" aria-label="Ringkasan arsip historis semua unit">
                 <div className="panel-heading">
                   <div>
                     <h3>Arsip historis lintas unit</h3>
-                    <p>Ringkasan agregat; identitas pasien dan kronologi tidak ditampilkan.</p>
+                    <p>Pemetaan unit memakai kecocokan persis pada Ruangan, lalu Departemen Penyebab; riwayat Ruangan akun ditampilkan pada panel di atas.</p>
                   </div>
                   <span className="history-scope-label">Semua unit</span>
                 </div>
@@ -1997,8 +2162,8 @@ export default function Portal() {
                   <>
                     <div className="historical-summary-metrics">
                       <div><span>Total arsip</span><strong>{historicalSummary.total}</strong></div>
-                      <div><span>Sudah cocok ke unit</span><strong>{historicalSummary.mapped}</strong></div>
-                      <div><span>Belum terpetakan</span><strong>{historicalSummary.unassigned}</strong></div>
+                      <div><span>Ruangan/departemen cocok ke unit</span><strong>{historicalSummary.mapped}</strong></div>
+                      <div><span>Ruangan/departemen belum cocok</span><strong>{historicalSummary.unassigned}</strong></div>
                       <div><span>Perbedaan grading</span><strong>{historicalSummary.gradeDisagreements}</strong></div>
                     </div>
                     <div className="historical-summary-breakdowns">
@@ -2044,7 +2209,7 @@ export default function Portal() {
 
               <section className="panel recent-panel">
                 <div className="panel-heading">
-                <div><h3>Laporan terbaru</h3><p>Ringkasan laporan dari unit {profile.unit}</p></div>
+                <div><h3>Laporan terbaru</h3><p>Ringkasan laporan dari unit {getUnitDisplayName(profile.unit)}</p></div>
                 <button className="text-link" onClick={() => setPage("quality")}>Lihat semua <Icon name="arrow" size={15} /></button>
                 </div>
                 {reportsLoading ? <div className="empty-state">Memuat laporan...</div> : incidents.length === 0 ? <div className="empty-state">Belum ada laporan dari unit ini.</div> : <IncidentTable incidents={incidents.slice(0, 3)} compact />}
@@ -2066,8 +2231,15 @@ export default function Portal() {
                 <FormSection number="01" title="Data pasien" description="Informasi dasar pasien yang terkait dengan insiden.">
                   <div className="form-grid">
                     <Field label="Nama pasien"><input required name="patient_name" type="text" placeholder="Masukkan nama sesuai data resmi" /></Field>
-                    <Field label="Nomor rekam medis"><input required name="medical_record_number" type="text" placeholder="Contoh: 00-12-34" /></Field>
-                    <Field label="Ruangan / unit pelapor"><input value={profile.unit} readOnly aria-readonly="true" /></Field>
+                    <Field label="Nomor rekam medis"><input required name="medical_record_number" type="text" placeholder="Contoh: 00-12-34" value={reportMedicalRecordNumber} onChange={(event) => setReportMedicalRecordNumber(event.target.value)} /></Field>
+                    {duplicatePatientLookupLoading && <p className="duplicate-patient-message field-full" role="status">Memeriksa nomor RM pada laporan yang dapat diakses akun unit ini...</p>}
+                    {duplicatePatientLookupError && <p className="duplicate-patient-error field-full" role="alert">{duplicatePatientLookupError}</p>}
+                    {duplicatePatientNames.length > 0 && <div className="duplicate-patient-notice field-full" role="status">
+                      <strong>Nomor rekam medis ditemukan pada laporan sebelumnya</strong>
+                      <p>Nama pasien yang tercatat: <b>{duplicatePatientNames.join(", ")}</b></p>
+                      <small>Pastikan nomor RM dan nama pasien benar. Peringatan ini tidak memblokir pengiriman laporan baru.</small>
+                    </div>}
+                    <Field label="Ruangan / unit pelapor"><input value={getUnitDisplayName(profile.unit)} readOnly aria-readonly="true" /></Field>
                     <PatientAgeFields />
                     <Field label="Jenis kelamin"><select required name="gender" defaultValue=""><option value="" disabled>Pilih jenis kelamin</option><option>Laki-laki</option><option>Perempuan</option></select></Field>
                     <Field label="Penanggung biaya"><select required name="payer" defaultValue=""><option value="" disabled>Pilih penanggung biaya</option><option>BPJS</option><option>Pribadi</option><option>Asuransi swasta</option><option>Jamkesda</option><option>Perusahaan</option><option>Lainnya</option></select></Field>
@@ -2081,7 +2253,7 @@ export default function Portal() {
                     <Field label="Jenis insiden"><select required name="incident_type" defaultValue=""><option value="" disabled>Pilih jenis insiden</option><option value="KPC">Kondisi Potensial Cedera (KPC)</option><option value="KNC">Kejadian Nyaris Cedera (KNC)</option><option value="KTC">Kejadian Tidak Cedera (KTC)</option><option value="KTD">Kejadian Tidak Diharapkan (KTD)</option><option value="Sentinel">Kejadian Sentinel</option></select></Field>
                     <Field label="Insiden menyangkut"><select required name="incident_concerns" defaultValue=""><option value="" disabled>Pilih jenis pelayanan</option><option>Pasien rawat inap</option><option>Pasien rawat jalan</option><option>Pasien IGD</option><option>Lainnya</option></select></Field>
                     <Field label="Terkait pelayanan / pemeriksaan" className="field-full"><select required name="related_service" defaultValue=""><option value="" disabled>Pilih pelayanan</option><option>Penyakit Dalam dan Subspesialisasinya</option><option>Anak dan Subspesialisasinya</option><option>Bedah dan Subspesialisasinya</option><option>Obstetri Gynekologi dan Subspesialisasinya</option><option>THT dan Subspesialisasinya</option><option>Mata dan Subspesialisasinya</option><option>Saraf dan Subspesialisasinya</option><option>Anastesi dan Subspesialisasinya</option><option>Kulit & Kelamin dan Subspesialisasinya</option><option>Jantung dan Subspesialisasinya</option><option>Paru dan Subspesialisasinya</option><option>Jiwa dan Subspesialisasinya</option><option>Urologi dan Subspesialisasinya</option><option>Orthopedi dan Subspesialisasinya</option><option>Lain-lain</option></select></Field>
-                    <Field label="Insiden (ringkasan)" className="field-full"><input required name="incident_summary" type="text" maxLength={240} placeholder="Contoh: pasien jatuh dari tempat tidur" value={reportIncidentSummary} onChange={(event) => {
+                    <Field label="Insiden (ringkasan)" className="field-full"><input required name="incident_summary" type="text" maxLength={240} placeholder="Contoh: pasien terjatuh dari tempat tidur saat dipindahkan" value={reportIncidentSummary} onChange={(event) => {
                       setReportIncidentSummary(event.target.value);
                       setReportFrequency(null);
                       setReportFrequencyError("");
@@ -2089,11 +2261,11 @@ export default function Portal() {
                       setReportProbabilityManuallySelected(false);
                       setReportGrade(null);
                     }} /></Field>
-                    {reportFrequencyLoading && <p className="incident-frequency-message field-full" role="status">Mencari laporan serupa di database...</p>}
+                    {reportFrequencyLoading && <p className="incident-frequency-message field-full" role="status">Mencari riwayat dengan frasa dan kemiripan kejadian...</p>}
                     {reportFrequencyError && <p className="incident-frequency-error field-full" role="alert">{reportFrequencyError}</p>}
                     {reportFrequency && <div className="incident-frequency-summary field-full" aria-live="polite">
                       <strong>Riwayat laporan serupa · {reportFrequency.lookback_years} tahun terakhir</strong>
-                      <p>{reportFrequency.hospital_count} laporan di seluruh rumah sakit, termasuk {reportFrequency.unit_count} di unit {profile.unit}.</p>
+                      <p>{reportFrequency.hospital_count} laporan di seluruh rumah sakit, termasuk {reportFrequency.unit_count} di ruangan/unit akun {getUnitDisplayName(profile.unit)}.</p>
                       {reportFrequency.suggested_probability ? (
                         <p>
                           Saran probabilitas otomatis: <b>{reportFrequency.suggested_probability}</b> — {ikpProbabilityLabels[reportFrequency.suggested_probability]}. Saran ini mengisi probabilitas awal dan dapat diubah setelah penilaian petugas.
@@ -2101,7 +2273,7 @@ export default function Portal() {
                       ) : (
                         <p>Tidak ditemukan ringkasan yang cocok. Data kosong tidak dianggap sebagai bukti bahwa insiden belum pernah terjadi; tentukan probabilitas secara manual.</p>
                       )}
-                      <small>Pemetaan hitungan 10 tahun: 1 laporan = probabilitas 1; 2–4 = 2; 5–10 = 3; 11–119 = 4; 120 atau lebih = 5. Nol temuan tidak menghasilkan saran. Pencocokan kata/frasa termasuk kolom Insiden dari arsip Excel; hitungan laporan bukan kepastian seluruh kejadian.</small>
+                      <small>Pemetaan hitungan 10 tahun: 1 laporan = probabilitas 1; 2–4 = 2; 5–10 = 3; 11–119 = 4; 120 atau lebih = 5. Nol temuan tidak menghasilkan saran. Pencarian memakai frasa dan kemiripan teks, termasuk kolom Insiden dari arsip Excel; hasilnya bukan penilaian semantik atau kepastian seluruh kejadian.</small>
                     </div>}
                     <Field label="Kronologi kejadian" className="field-full"><textarea required name="chronology" rows={4} placeholder="Tuliskan urutan kejadian secara faktual dan jelas..." /></Field>
                     <Field label="Dampak terhadap pasien"><select required name="impact" defaultValue="" onChange={(event) => {
@@ -2149,7 +2321,7 @@ export default function Portal() {
                   </div>
                 </FormSection>
                 <div className="form-footer">
-                  <span><Icon name="shield" size={16} /> Laporan disimpan untuk unit {profile.unit}.</span>
+                  <span><Icon name="shield" size={16} /> Laporan disimpan untuk unit {getUnitDisplayName(profile.unit)}.</span>
                   <button className="button button-primary" type="submit" disabled={reportSubmitting}>{reportSubmitting ? "Menyimpan..." : "Simpan laporan"} <Icon name="arrow" size={16} /></button>
                 </div>
               </form>
@@ -2167,7 +2339,7 @@ export default function Portal() {
           {page === "quality" && (
             <div className="page-stack">
               <div className="page-heading-row">
-                <div><div className="eyebrow"><span className="eyebrow-line" /> LAPORAN UNIT</div><h1>Laporan <span>saya</span></h1><p className="page-lead">Data dibatasi oleh hak akses akun Pelapor unit {profile.unit}.</p></div>
+              <div><div className="eyebrow"><span className="eyebrow-line" /> LAPORAN UNIT</div><h1>Laporan <span>saya</span></h1><p className="page-lead">Data dibatasi oleh hak akses akun Pelapor unit {getUnitDisplayName(profile.unit)}.</p></div>
                 <button className="button button-secondary" onClick={() => void refreshReports()} disabled={reportsLoading}><Icon name="clock" size={16} /> Muat ulang</button>
               </div>
               <div className="filter-toolbar">
@@ -2196,7 +2368,7 @@ export default function Portal() {
                   manage
                   editRequestsAvailable={editRequestsAvailable}
                 />}
-                <div className="table-footnote"><span><i /> Unit: {profile.unit}</span><span>Akses akun Pelapor</span></div>
+                <div className="table-footnote"><span><i /> Unit: {getUnitDisplayName(profile.unit)}</span><span>Akses akun Pelapor</span></div>
               </section>
             </div>
           )}
@@ -2952,7 +3124,7 @@ function SimpleInvestigationPage({
         <div>
           <div className="eyebrow"><span className="eyebrow-line" /> TINDAK LANJUT LAPORAN</div>
           <h1>Lembar kerja <span>investigasi sederhana</span></h1>
-          <p className="page-lead">Untuk laporan risiko Biru/Hijau di unit {unit}. Data dibatasi oleh hak akses Supabase.</p>
+          <p className="page-lead">Untuk laporan risiko Biru/Hijau di unit {getUnitDisplayName(unit)}. Data dibatasi oleh hak akses Supabase.</p>
         </div>
         <button className="button button-secondary" type="button" onClick={() => window.print()} disabled={!selectedIncident || loadingRecord}>
           Cetak / Simpan PDF
@@ -3246,7 +3418,7 @@ function SimpleInvestigationPage({
           />
           <table className="print-meta-table">
             <tbody>
-              <tr><th>ID Laporan</th><td>{selectedIncident.id}</td><th>Unit</th><td>{unit}</td></tr>
+              <tr><th>ID Laporan</th><td>{selectedIncident.id}</td><th>Unit</th><td>{getUnitDisplayName(unit)}</td></tr>
               <tr><th>Nama Pasien</th><td>{selectedIncident.patient}</td><th>Nomor MR</th><td>{selectedIncident.report.medical_record_number}</td></tr>
               <tr><th>Kejadian</th><td>{selectedIncident.incident}</td><th>Grading Risiko</th><td>{selectedIncident.grade}</td></tr>
               <tr><th>Tanggal Insiden</th><td>{formatPrintDate(selectedIncident.report.incident_date)}</td><th>Waktu</th><td>{selectedIncident.report.incident_time.slice(0, 5)} WIB</td></tr>
@@ -3617,7 +3789,7 @@ function ReportCorrectionDialog({
             <div className="form-grid">
               <Field label="Nama pasien"><input required name="patient_name" defaultValue={report.patient_name} /></Field>
               <Field label="Nomor rekam medis"><input required name="medical_record_number" defaultValue={report.medical_record_number} /></Field>
-              <Field label="Ruangan / unit pelapor"><input value={unit} readOnly aria-readonly="true" /></Field>
+              <Field label="Ruangan / unit pelapor"><input value={getUnitDisplayName(unit)} readOnly aria-readonly="true" /></Field>
               <PatientAgeFields initialAge={report.patient_age} />
               <Field label="Jenis kelamin"><select required name="gender" defaultValue={report.gender}><option>Laki-laki</option><option>Perempuan</option></select></Field>
               <Field label="Penanggung biaya"><select required name="payer" defaultValue={report.payer}><option>BPJS</option><option>Pribadi</option><option>Asuransi swasta</option><option>Jamkesda</option><option>Perusahaan</option><option>Lainnya</option></select></Field>

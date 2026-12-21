@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { getUnitDisplayName } from "@/lib/units";
 
 type JsonRecord = Record<string, unknown>;
 type WorkspaceTab = "dashboard" | "incoming" | "all" | "archive" | "investigations" | "rca" | "triage" | "requests" | "transfers";
@@ -710,7 +711,7 @@ export default function PmkpWorkspace({
   const triageReports = currentReports.filter((report) =>
     isPriorityForTriage(report, investigationByReport.get(report.id), triageByReport.get(report.id)));
   const rcaCount = rcaReports.length;
-  const unitCounts = countBy(currentReports, (report) => report.room || "Unit tidak diketahui").slice(0, 8);
+  const unitCounts = countBy(currentReports, (report) => getUnitDisplayName(report.room || "Unit tidak diketahui")).slice(0, 8);
   const gradeOrder = ["MERAH", "KUNING", "HIJAU", "BIRU"];
   const gradeCounts = gradeOrder.map((grade) => ({
     label: grade,
@@ -755,7 +756,7 @@ export default function PmkpWorkspace({
   });
   const filteredCurrentArchive = currentReports.filter((report) => {
     if (tab !== "archive" || !inArchiveYear(dateYear(report.reported_at))) return false;
-    const haystack = JSON.stringify(report).toLocaleLowerCase("id-ID");
+    const haystack = `${JSON.stringify(report)} ${getUnitDisplayName(report.room)}`.toLocaleLowerCase("id-ID");
     return !searched || haystack.includes(searched);
   });
   const filteredCurrent = currentReports.filter((report) => {
@@ -770,7 +771,7 @@ export default function PmkpWorkspace({
         !((!predatesReport(triage?.updated_at, report) && triage?.investigation_type === "rca") ||
           (!triage && !predatesReport(investigation?.updated_at, report) && investigation?.needs_further_investigation === true))) return false;
     if (tab === "triage" && !isPriorityForTriage(report, investigation, triage)) return false;
-    const haystack = JSON.stringify([report, investigation]).toLocaleLowerCase("id-ID");
+    const haystack = `${JSON.stringify([report, investigation])} ${getUnitDisplayName(report.room)}`.toLocaleLowerCase("id-ID");
     return !searched || haystack.includes(searched);
   });
   const filteredRequests = editRequests.filter((request) => {
@@ -781,6 +782,7 @@ export default function PmkpWorkspace({
       request.requested_fields.join(" "),
       report?.report_code,
       report?.room,
+      report ? getUnitDisplayName(report.room) : "",
     ].join(" ").toLocaleLowerCase("id-ID");
     return !searched || searchable.includes(searched);
   });
@@ -788,8 +790,10 @@ export default function PmkpWorkspace({
     const report = currentReports.find((item) => item.id === transfer.report_id);
     const searchable = [
       transfer.from_unit,
+      getUnitDisplayName(transfer.from_unit),
       transfer.from_email,
       transfer.to_unit,
+      getUnitDisplayName(transfer.to_unit),
       transfer.to_email,
       transfer.reason,
       report?.report_code,
@@ -954,7 +958,7 @@ export default function PmkpWorkspace({
                   key={report.id}
                   onClick={() => { selectTab("incoming"); setSearch(report.report_code); }}
                 >
-                  <span><strong>{report.report_code}</strong><small>{report.patient_name} · {report.room}</small></span>
+                  <span><strong>{report.report_code}</strong><small>{report.patient_name} · {getUnitDisplayName(report.room)}</small></span>
                   <span><b>{reportGrade(report, triageByReport.get(report.id))}</b><small>{report.reported_at?.slice(0, 10)}</small></span>
                 </button>
               )) : <p className="pmkp-chart-empty">Tidak ada laporan baru yang menunggu tinjauan.</p>}
@@ -992,7 +996,7 @@ export default function PmkpWorkspace({
                     <div className="pmkp-record-main">
                       <span className="pmkp-record-kind">PERMOHONAN PERUBAHAN · {new Date(request.created_at).toLocaleDateString("id-ID")}</span>
                       <h3>{report?.report_code ?? request.report_id}</h3>
-                      <p>{report ? `${report.room} · ${report.reported_at.slice(0, 10)}` : "Unit/tanggal laporan tidak tersedia"}</p>
+                      <p>{report ? `${getUnitDisplayName(report.room)} · ${report.reported_at.slice(0, 10)}` : "Unit/tanggal laporan tidak tersedia"}</p>
                     </div>
                     <div className="pmkp-record-badges"><span>{statusLabel}</span></div>
                   </div>
@@ -1066,7 +1070,7 @@ export default function PmkpWorkspace({
                     <div className="pmkp-record-main">
                       <span className="pmkp-record-kind">ALIH LAPORAN · {new Date(transfer.created_at).toLocaleString("id-ID")}</span>
                       <h3>{report?.report_code ?? transfer.report_id}</h3>
-                      <p>{report?.patient_name ? `${report.patient_name} · ` : ""}{transfer.from_unit} → {transfer.to_unit}</p>
+                      <p>{report?.patient_name ? `${report.patient_name} · ` : ""}{getUnitDisplayName(transfer.from_unit)} → {getUnitDisplayName(transfer.to_unit)}</p>
                       <p>{transfer.from_email ?? "Akun asal tidak tersedia"} → {transfer.to_email ?? "Akun tujuan tidak tersedia"}</p>
                       <p>Dialihkan oleh {transfer.transferred_by_email ?? "akun PMKP"}</p>
                     </div>
@@ -1182,7 +1186,7 @@ export default function PmkpWorkspace({
                 <div className="pmkp-record-main">
                   <span className="pmkp-record-kind">LAPORAN TAHUN BERJALAN · {report.status}</span>
                   <h3>{report.patient_name || "Nama pasien tidak tersedia"}</h3>
-                  <p>{report.report_code} · {report.room} · {report.reported_at.slice(0, 10)}</p>
+                  <p>{report.report_code} · {getUnitDisplayName(report.room)} · {report.reported_at.slice(0, 10)}</p>
                   <p className="pmkp-record-incident">{report.incident_summary}</p>
                 </div>
                 <div className="pmkp-record-badges">
@@ -1210,7 +1214,7 @@ export default function PmkpWorkspace({
                 <div className="pmkp-record-main">
                   <span className="pmkp-record-kind">LAPORAN BARU · {report.status}</span>
                   <h3>{report.patient_name || "Nama pasien tidak tersedia"}</h3>
-                  <p>{report.report_code} · {report.room} · {report.reported_at?.slice(0, 10) || "Tanggal tidak tersedia"}</p>
+                  <p>{report.report_code} · {getUnitDisplayName(report.room)} · {report.reported_at?.slice(0, 10) || "Tanggal tidak tersedia"}</p>
                   <p className="pmkp-record-incident">{report.incident_summary}</p>
                 </div>
                 <div className="pmkp-record-badges">
@@ -1265,7 +1269,7 @@ export default function PmkpWorkspace({
                     <h4>Riwayat alih laporan</h4>
                     {reportTransfers.filter((transfer) => transfer.report_id === report.id).map((transfer) => (
                       <div className="pmkp-transfer-history-row" key={transfer.id}>
-                        <strong>{transfer.from_unit} → {transfer.to_unit}</strong>
+                        <strong>{getUnitDisplayName(transfer.from_unit)} → {getUnitDisplayName(transfer.to_unit)}</strong>
                         <span>{transfer.from_email ?? "Akun asal"} → {transfer.to_email ?? "Akun tujuan"}</span>
                         <small>{new Date(transfer.created_at).toLocaleString("id-ID")} · oleh {transfer.transferred_by_email ?? "akun PMKP"} · {transfer.reason}</small>
                       </div>
@@ -1395,7 +1399,7 @@ function PmkpTriageDialog({
         <h2 id="pmkp-triage-title">{existing ? "Perbarui triase PMKP" : "Terima & lakukan triase"}</h2>
         <p>Verifikasi laporan, tetapkan jalur investigasi, dan catat alasan serta penanggung jawab.</p>
         <div className="modal-reference">
-          <span>{report.report_code} · {report.room}</span>
+          <span>{report.report_code} · {getUnitDisplayName(report.room)}</span>
           <strong>{report.patient_name}</strong>
         </div>
         <form className="pmkp-triage-form" onSubmit={(event) => void handleSubmit(event)}>
@@ -1428,7 +1432,7 @@ function PmkpTriageDialog({
             </label>
             <label className="field">
               <span className="field-label">Unit penanggung jawab</span>
-              <input required name="responsible_unit" defaultValue={existing?.responsible_unit ?? report.room} />
+              <input required name="responsible_unit" defaultValue={existing?.responsible_unit ?? getUnitDisplayName(report.room)} />
             </label>
           </div>
           {error && <p className="auth-error form-error" role="alert">{error}</p>}

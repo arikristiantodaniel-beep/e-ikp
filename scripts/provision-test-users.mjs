@@ -38,6 +38,7 @@ const units = [
   "GIZI",
   "PENDAFTARAN RAWAT JALAN",
   "REKAM MEDIS",
+  "RADIOLOGI",
 ];
 
 const supabase = createClient(url, serviceRoleKey, {

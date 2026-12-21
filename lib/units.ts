@@ -11,7 +11,7 @@ export const HOSPITAL_UNITS = [
   "CANDI SELOGRIYO",
   "CANDI MENDUT",
   "IBS",
-  "POLIKLINIK",
+  "RAWAT JALAN",
   "VK",
   "PONEK",
   "CSSD",
@@ -22,10 +22,20 @@ export const HOSPITAL_UNITS = [
   "GIZI",
   "PENDAFTARAN RAWAT JALAN",
   "REKAM MEDIS",
+  "RADIOLOGI",
 ] as const;
 
+export function getUnitDisplayName(unit: string) {
+  return unit === "POLIKLINIK" ? "RAWAT JALAN" : unit;
+}
+
+export function isHospitalUnit(unit: string) {
+  return unit === "POLIKLINIK" || HOSPITAL_UNITS.some((knownUnit) => knownUnit === unit);
+}
+
 export function getUnitLoginEmail(unit: string) {
-  const username = unit
+  const accountUnit = unit === "RAWAT JALAN" ? "POLIKLINIK" : unit;
+  const username = accountUnit
     .normalize("NFKD")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")

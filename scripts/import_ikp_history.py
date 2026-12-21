@@ -42,7 +42,9 @@ SYSTEM_UNITS = {
     "GIZI",
     "PENDAFTARAN RAWAT JALAN",
     "REKAM MEDIS",
+    "RADIOLOGI",
 }
+UNIT_ALIASES = {"rawat jalan": "poliklinik"}
 
 GRADE_MATRIX = {
     1: ["BIRU", "BIRU", "HIJAU", "KUNING", "MERAH"],
@@ -202,6 +204,53 @@ def get_cell(row_values, column):
     return (row_values.get(column, "") or "").strip()
 
 
+def match_system_unit(value):
+    normalized_value = (value or "").strip().casefold()
+    normalized_value = UNIT_ALIASES.get(normalized_value, normalized_value)
+    return next(
+        (unit for unit in SYSTEM_UNITS if unit.casefold() == normalized_value),
+        None,
+    )
+
+
+def deduplicate_records(records):
+    unique_records = []
+    seen_report_codes = {}
+    seen_rows_without_code = set()
+    skipped_duplicates = 0
+
+    for record in records:
+        fingerprint = json.dumps(
+            record["source_data"],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        report_code = record["source_report_code"]
+
+        if report_code:
+            normalized_code = report_code.strip().casefold()
+            previous_fingerprint = seen_report_codes.get(normalized_code)
+            if previous_fingerprint is not None:
+                if previous_fingerprint != fingerprint:
+                    raise ValueError(
+                        "ID Laporan sumber duplikat dengan isi berbeda; "
+                        "periksa workbook sebelum impor."
+                    )
+                skipped_duplicates += 1
+                continue
+            seen_report_codes[normalized_code] = fingerprint
+        else:
+            if fingerprint in seen_rows_without_code:
+                skipped_duplicates += 1
+                continue
+            seen_rows_without_code.add(fingerprint)
+
+        unique_records.append(record)
+
+    return unique_records, skipped_duplicates
+
+
 def build_records(workbook_path):
     sheets = read_workbook(workbook_path)
     records = []
@@ -250,10 +299,7 @@ def build_records(workbook_path):
             source_unit = get_cell(
                 row_values, column_by_header["Ruangan"] + str(row_number)
             ) or None
-            owner_unit = next(
-                (unit for unit in SYSTEM_UNITS if department and unit.casefold() == department.casefold()),
-                None,
-            )
+            owner_unit = match_system_unit(source_unit) or match_system_unit(department)
 
             impact = get_cell(
                 row_values, column_by_header["Dampak Insiden"] + str(row_number)
@@ -393,19 +439,13 @@ def main():
         parser.error("File harus berformat .xlsx.")
 
     try:
-        records = build_records(workbook_path)
+        records, skipped_duplicates = deduplicate_records(build_records(workbook_path))
     except (OSError, KeyError, ValueError, zipfile.BadZipFile) as error:
         parser.error(f"Workbook tidak dapat diproses: {error}")
     if not records:
         parser.error("Workbook tidak memiliki baris laporan.")
 
     exact_unit_count = sum(record["owner_unit"] is not None for record in records)
-    source_codes = [
-        record["source_report_code"]
-        for record in records
-        if record["source_report_code"]
-    ]
-    duplicate_codes = len(source_codes) - len(set(source_codes))
     missing_codes = sum(record["source_report_code"] is None for record in records)
     grade_disagreements = sum(
         normalize_grade(record["source_grade"])
@@ -421,12 +461,11 @@ def main():
     print(f"- Laporan diproses: {len(records)}")
     print(f"- Unit terpetakan persis: {exact_unit_count}")
     print(f"- Disimpan sebagai historis tanpa unit: {len(records) - exact_unit_count}")
-    print(f"- ID laporan kosong: {missing_codes}; duplikat: {duplicate_codes}")
+    print(f"- ID laporan kosong: {missing_codes}")
+    print(f"- Baris identik yang dilewati: {skipped_duplicates}")
     print(f"- Perbedaan grading Excel vs perhitungan sistem: {grade_disagreements}")
     print(f"- Referensi lampiran: {attachment_count}")
 
-    if duplicate_codes:
-        parser.error("ID laporan sumber duplikat; impor dihentikan untuk mencegah tabrakan.")
     if args.apply:
         import_records(records)
         print(f"Impor selesai: {len(records)} baris di-upsert ke arsip historis.")
